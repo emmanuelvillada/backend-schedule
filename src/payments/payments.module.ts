@@ -1,10 +1,10 @@
 import { Module } from '@nestjs/common';
 import { PaymentsService } from './payments.service';
 import { PaymentsController } from './payments.controller';
-import { MailModule } from 'src/mail/mail.module';
+import { NotificationsModule } from 'src/notifications/notifications.module';
 
 @Module({
-  imports: [MailModule],
+  imports: [NotificationsModule],
   controllers: [PaymentsController],
   providers: [PaymentsService],
 })

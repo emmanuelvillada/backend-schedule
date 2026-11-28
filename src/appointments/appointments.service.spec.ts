@@ -1,26 +1,161 @@
-import { Test, TestingModule } from '@nestjs/testing';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { AppointmentsService } from './appointments.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { SchedulesService } from '../schedules/schedules.service';
-import { MailService } from '../mail/mail.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { AuthUser } from '../auth/types/auth-user.type';
 
-describe('AppointmentsService', () => {
+describe('AppointmentsService.create', () => {
+  const client = { id: 'c1', role: 'CLIENT' } as AuthUser;
+  const owner = { id: 'o1', role: 'BUSINESS_OWNER' } as AuthUser;
+  const baseDto = {
+    businessId: 'b1',
+    startTime: '2026-12-01T10:00:00-05:00',
+    serviceIds: ['s1'],
+  };
+
+  let prisma: {
+    business: { findUnique: jest.Mock };
+    user: { findUnique: jest.Mock };
+    service: { findMany: jest.Mock };
+    employee: { count: jest.Mock };
+    appointment: { findFirst: jest.Mock; create: jest.Mock };
+    $executeRaw: jest.Mock;
+    $transaction: jest.Mock;
+  };
+  let schedules: Record<string, jest.Mock>;
   let service: AppointmentsService;
 
-  beforeEach(async () => {
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        AppointmentsService,
-        { provide: PrismaService, useValue: {} },
-        { provide: SchedulesService, useValue: {} },
-        { provide: MailService, useValue: {} },
-      ],
-    }).compile();
-
-    service = module.get<AppointmentsService>(AppointmentsService);
+  beforeEach(() => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-11-30T12:00:00Z'));
+    prisma = {
+      business: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ isActive: true, ownerId: 'o1' }),
+      },
+      user: { findUnique: jest.fn().mockResolvedValue({ isActive: true }) },
+      service: {
+        findMany: jest
+          .fn()
+          .mockResolvedValue([{ id: 's1', durationMin: 30, price: 20000 }]),
+      },
+      employee: { count: jest.fn().mockResolvedValue(0) },
+      appointment: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest
+          .fn()
+          .mockImplementation(({ data }) =>
+            Promise.resolve({ id: 'a1', ...data }),
+          ),
+      },
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      $transaction: jest.fn(),
+    };
+    // La transacción interactiva recibe el mismo mock como `tx`.
+    prisma.$transaction.mockImplementation((fn: (tx: unknown) => unknown) =>
+      fn(prisma),
+    );
+    schedules = {
+      isClosed: jest.fn().mockResolvedValue(false),
+      getOpenHours: jest
+        .fn()
+        .mockResolvedValue({ openTime: '09:00', closeTime: '18:00' }),
+      isWithinHours: jest.fn().mockReturnValue(true),
+      findAvailableEmployee: jest.fn(),
+    };
+    service = new AppointmentsService(
+      prisma as unknown as PrismaService,
+      schedules as unknown as SchedulesService,
+      {
+        notifyAppointmentBooked: jest.fn().mockResolvedValue(undefined),
+      } as unknown as NotificationsService,
+      { get: () => undefined } as unknown as ConfigService,
+    );
+    // notifyBooked necesita client/business del include; no aplica aquí
+    jest
+      .spyOn(service as unknown as { notifyBooked: () => void }, 'notifyBooked')
+      .mockResolvedValue(undefined as never);
   });
 
-  it('should be defined', () => {
-    expect(service).toBeDefined();
+  afterEach(() => jest.useRealTimers());
+
+  it('guarda el instante UTC real y usa el día local del negocio', async () => {
+    await service.create(baseDto, client);
+
+    const { data } = prisma.appointment.create.mock.calls[0][0];
+    expect(data.startTime.toISOString()).toBe('2026-12-01T15:00:00.000Z');
+    expect(data.endTime.toISOString()).toBe('2026-12-01T15:30:00.000Z');
+    expect(data.clientId).toBe('c1');
+    expect(schedules.isClosed).toHaveBeenCalledWith('b1', '2026-12-01');
+    expect(schedules.getOpenHours).toHaveBeenCalledWith('b1', null, 2);
+  });
+
+  it('solo acepta servicios del mismo negocio', async () => {
+    prisma.service.findMany.mockResolvedValue([]); // s1 es de otro negocio
+    await expect(service.create(baseDto, client)).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(prisma.service.findMany).toHaveBeenCalledWith({
+      where: { id: { in: ['s1'] }, businessId: 'b1', isActive: true },
+    });
+  });
+
+  it('rechaza reservas en el pasado', async () => {
+    await expect(
+      service.create(
+        { ...baseDto, startTime: '2026-11-29T10:00:00-05:00' },
+        client,
+      ),
+    ).rejects.toThrow('hora pasada');
+  });
+
+  it('rechaza reservas en un negocio inactivo', async () => {
+    prisma.business.findUnique.mockResolvedValue({
+      isActive: false,
+      ownerId: 'o1',
+    });
+    await expect(service.create(baseDto, client)).rejects.toThrow(
+      'no está activo',
+    );
+  });
+
+  it('un CLIENT no puede reservar a nombre de otro', async () => {
+    await service.create({ ...baseDto, clientId: 'otro' }, client);
+    expect(prisma.appointment.create.mock.calls[0][0].data.clientId).toBe('c1');
+  });
+
+  it('un dueño no puede reservar para terceros en un negocio ajeno', async () => {
+    prisma.business.findUnique.mockResolvedValue({
+      isActive: true,
+      ownerId: 'otro-dueño',
+    });
+    await expect(
+      service.create({ ...baseDto, clientId: 'c9' }, owner),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('un dueño no puede reservar para un cliente inexistente', async () => {
+    prisma.user.findUnique.mockResolvedValue(null);
+    await expect(
+      service.create({ ...baseDto, clientId: 'c9' }, owner),
+    ).rejects.toThrow('El cliente no existe');
+  });
+
+  it('toma el lock del negocio y crea la cita dentro de la transacción', async () => {
+    await service.create(baseDto, client);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
+    const [, lockKey] = prisma.$executeRaw.mock.calls[0];
+    expect(lockKey).toBe('appointments:b1');
+  });
+
+  it('rechaza si la franja ya se ocupó (chequeo dentro del lock)', async () => {
+    prisma.appointment.findFirst.mockResolvedValue({ id: 'otra' });
+    await expect(service.create(baseDto, client)).rejects.toThrow(
+      'ya no está disponible',
+    );
+    expect(prisma.appointment.create).not.toHaveBeenCalled();
   });
 });

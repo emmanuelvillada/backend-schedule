@@ -255,19 +255,29 @@ export class MailService {
     employeeName,
     businessName,
   }: ReminderEmailData) {
+    // dateLabel ya incluye la hora en zona de Bogotá; no usar getHours()
+    // porque el servidor corre en UTC.
     const dateLabel = this.formatDateEs(startTime);
-    const conQuien = employeeName ? ` con ${escapeHtml(employeeName)}` : '';
-    const enDonde = businessName ? ` en ${escapeHtml(businessName)}` : '';
+    const withWhom = employeeName ? ` con ${employeeName}` : '';
+    const where = businessName ? ` en ${businessName}` : '';
+    const withWhomHtml = employeeName
+      ? ` con <strong>${escapeHtml(employeeName)}</strong>`
+      : '';
+    const whereHtml = businessName
+      ? ` en <strong>${escapeHtml(businessName)}</strong>`
+      : '';
 
     return this.sendEmail({
       to,
-      subject: 'Recordatorio de cita',
+      subject: businessName
+        ? `Recordatorio: tu cita en ${businessName}`
+        : 'Recordatorio de cita',
       html: this.buildLayout(`
-      <h2>Hola ${escapeHtml(name)}</h2>
-      <p>Te recordamos que tienes una cita el ${dateLabel}.</p>
-    `),
-      text: `Te recordamos que tienes una cita${conQuien}${enDonde} el ${dateLabel}.
-      a las ${startTime.getHours()}:${startTime.getMinutes()} hrs.`,
+        <h2>Hola ${escapeHtml(name)}</h2>
+        <p>Te recordamos que tienes una cita${withWhomHtml}${whereHtml} el ${dateLabel}.</p>
+        <p>Si no puedes asistir, cancélala desde la aplicación para liberar el horario.</p>
+      `),
+      text: `Hola ${name}. Te recordamos que tienes una cita${withWhom}${where} el ${dateLabel}. Si no puedes asistir, cancélala desde la aplicación.`,
     });
   }
 

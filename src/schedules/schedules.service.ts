@@ -4,18 +4,34 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { AppointmentStatus, Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CreateScheduleDto } from './dto/create-schedule.dto';
 import { CreateEmployeeScheduleDto } from './dto/create-employee-schedule.dto';
 import { CreateBusinessClosureDto } from './dto/create-business-closure.dto';
 import { AuthUser } from 'src/auth/types/auth-user.type';
+import {
+  dayOfWeekOf,
+  getZonedParts,
+  timeToMinutes,
+  zonedDayRange,
+  zonedTimeToUtc,
+} from 'src/common/utils/date';
 
 // Los slots candidatos siguen alineados a una grilla de 30 min (mejor UX
 // que ofrecer horas sueltas); lo que cambia es que ahora se exige que la
 // duración completa del servicio quepa libre a partir de ahí.
 const SLOT_STEP_MIN = 30;
 const DEFAULT_SLOT_DURATION_MIN = 30;
+
+interface DayContext {
+  businessId: string;
+  date: string; // "YYYY-MM-DD" local del negocio
+  dayOfWeek: number;
+  range: { start: Date; end: Date }; // el día local, en UTC
+  durationMin: number;
+  now: Date;
+}
 
 @Injectable()
 export class SchedulesService {
@@ -125,6 +141,10 @@ export class SchedulesService {
   }
 
   // ─── Availability (usado por Appointments) ────────────────────────
+  //
+  // `date` y los horarios "HH:mm" son hora local del negocio
+  // (BUSINESS_TIME_ZONE); las citas en la base son instantes UTC reales.
+  // Toda conversión pasa por common/utils/date.
 
   /**
    * Slots de 30min disponibles para un negocio en una fecha dada.
@@ -133,8 +153,9 @@ export class SchedulesService {
    *   sus propias citas.
    * - Si no se pasa `employeeId` y el negocio tiene trabajadores: un slot
    *   está disponible si AL MENOS UN trabajador está libre (unión).
-   * - Si el negocio no tiene trabajadores: comportamiento original,
-   *   horario del negocio menos todas sus citas.
+   * - Si el negocio no tiene trabajadores: horario del negocio menos todas
+   *   sus citas.
+   * Nunca se ofrecen horas que ya pasaron.
    */
   async getAvailableSlots(
     businessId: string,
@@ -144,20 +165,17 @@ export class SchedulesService {
   ): Promise<string[]> {
     if (await this.isClosed(businessId, date)) return [];
 
-    const dayOfWeek = new Date(date).getUTCDay();
-    const startOfDay = new Date(`${date}T00:00:00.000Z`);
-    const endOfDay = new Date(`${date}T23:59:59.999Z`);
+    const ctx: DayContext = {
+      businessId,
+      date,
+      dayOfWeek: dayOfWeekOf(date),
+      range: zonedDayRange(date),
+      durationMin,
+      now: new Date(),
+    };
 
     if (employeeId) {
-      return this.getEmployeeAvailableSlots(
-        businessId,
-        employeeId,
-        dayOfWeek,
-        date,
-        startOfDay,
-        endOfDay,
-        durationMin,
-      );
+      return this.getEmployeeAvailableSlots(ctx, employeeId);
     }
 
     const employees = await this.prisma.employee.findMany({
@@ -165,28 +183,11 @@ export class SchedulesService {
     });
 
     if (employees.length === 0) {
-      return this.getBusinessLevelSlots(
-        businessId,
-        dayOfWeek,
-        date,
-        startOfDay,
-        endOfDay,
-        durationMin,
-      );
+      return this.getBusinessLevelSlots(ctx);
     }
 
     const perEmployee = await Promise.all(
-      employees.map((e) =>
-        this.getEmployeeAvailableSlots(
-          businessId,
-          e.id,
-          dayOfWeek,
-          date,
-          startOfDay,
-          endOfDay,
-          durationMin,
-        ),
-      ),
+      employees.map((e) => this.getEmployeeAvailableSlots(ctx, e.id)),
     );
 
     return Array.from(new Set(perEmployee.flat())).sort();
@@ -226,24 +227,56 @@ export class SchedulesService {
   }
 
   /**
-   * Busca un trabajador libre para ese rango horario. Lo usa
-   * AppointmentsService cuando el cliente reserva sin elegir con quién.
+   * ¿El rango [startTime, endTime) cabe dentro del horario de atención?
+   * Compara en hora local del negocio. Una cita que cruza la medianoche
+   * nunca cabe (los horarios son dentro de un mismo día).
+   */
+  isWithinHours(
+    startTime: Date,
+    endTime: Date,
+    hours: { openTime: string; closeTime: string },
+  ): boolean {
+    const start = getZonedParts(startTime);
+    const end = getZonedParts(endTime);
+    const endMinutes =
+      end.date === start.date
+        ? end.minutes
+        : end.minutes === 0
+          ? 24 * 60 // termina justo a medianoche
+          : Infinity;
+    return (
+      start.minutes >= timeToMinutes(hours.openTime) &&
+      endMinutes <= timeToMinutes(hours.closeTime)
+    );
+  }
+
+  /**
+   * Busca un trabajador que trabaje ese día, en cuyo horario quepa la cita
+   * y que no tenga otra cita en ese rango. Lo usa AppointmentsService
+   * cuando el cliente reserva sin elegir con quién.
    */
   async findAvailableEmployee(
     businessId: string,
     startTime: Date,
     endTime: Date,
+    // Permite correr los chequeos dentro de la transacción de la reserva.
+    db: Prisma.TransactionClient = this.prisma,
   ): Promise<string | null> {
-    const employees = await this.prisma.employee.findMany({
+    const employees = await db.employee.findMany({
       where: { businessId },
     });
+    const { dayOfWeek } = getZonedParts(startTime);
 
     for (const employee of employees) {
-      const conflict = await this.prisma.appointment.findFirst({
+      const hours = await this.getOpenHours(businessId, employee.id, dayOfWeek);
+      if (!hours || !this.isWithinHours(startTime, endTime, hours)) continue;
+
+      const conflict = await db.appointment.findFirst({
         where: {
           employeeId: employee.id,
           status: { in: ['PENDING', 'CONFIRMED'] },
-          OR: [{ startTime: { lt: endTime }, endTime: { gt: startTime } }],
+          startTime: { lt: endTime },
+          endTime: { gt: startTime },
         },
       });
       if (!conflict) return employee.id;
@@ -253,97 +286,65 @@ export class SchedulesService {
   }
 
   private async getEmployeeAvailableSlots(
-    businessId: string,
+    ctx: DayContext,
     employeeId: string,
-    dayOfWeek: number,
-    date: string,
-    startOfDay: Date,
-    endOfDay: Date,
-    durationMin: number,
   ): Promise<string[]> {
-    const hours = await this.getOpenHours(businessId, employeeId, dayOfWeek);
+    const hours = await this.getOpenHours(
+      ctx.businessId,
+      employeeId,
+      ctx.dayOfWeek,
+    );
     if (!hours) return []; // Ni el trabajador ni el negocio abren ese día
 
-    const slots = this.generateSlots(
-      hours.openTime,
-      hours.closeTime,
-      SLOT_STEP_MIN,
-    );
-
     const appointments = await this.prisma.appointment.findMany({
-      where: {
-        employeeId,
-        status: { in: ['PENDING', 'CONFIRMED'] },
-        startTime: { gte: startOfDay, lte: endOfDay },
-      },
+      where: { employeeId, ...this.dayAppointmentsWhere(ctx) },
       select: { startTime: true, endTime: true },
     });
 
-    return this.filterAvailable(
-      slots,
-      date,
-      hours.closeTime,
-      durationMin,
-      appointments,
-    );
+    return this.filterAvailable(ctx, hours, appointments);
   }
 
-  private async getBusinessLevelSlots(
-    businessId: string,
-    dayOfWeek: number,
-    date: string,
-    startOfDay: Date,
-    endOfDay: Date,
-    durationMin: number,
-  ): Promise<string[]> {
-    const hours = await this.getOpenHours(businessId, null, dayOfWeek);
+  private async getBusinessLevelSlots(ctx: DayContext): Promise<string[]> {
+    const hours = await this.getOpenHours(ctx.businessId, null, ctx.dayOfWeek);
     if (!hours) return [];
 
-    const slots = this.generateSlots(
-      hours.openTime,
-      hours.closeTime,
-      SLOT_STEP_MIN,
-    );
-
     const appointments = await this.prisma.appointment.findMany({
-      where: {
-        businessId,
-        status: { in: ['PENDING', 'CONFIRMED'] },
-        startTime: { gte: startOfDay, lte: endOfDay },
-      },
+      where: { businessId: ctx.businessId, ...this.dayAppointmentsWhere(ctx) },
       select: { startTime: true, endTime: true },
     });
 
-    return this.filterAvailable(
-      slots,
-      date,
-      hours.closeTime,
-      durationMin,
-      appointments,
-    );
+    return this.filterAvailable(ctx, hours, appointments);
+  }
+
+  // Citas activas que se solapan con el día local (incluye una que empezó
+  // el día anterior y termina dentro de este).
+  private dayAppointmentsWhere(ctx: DayContext) {
+    return {
+      status: { in: ['PENDING', 'CONFIRMED'] as AppointmentStatus[] },
+      startTime: { lt: ctx.range.end },
+      endTime: { gt: ctx.range.start },
+    };
   }
 
   // Un slot solo cuenta como disponible si TODO el rango que ocuparía el
-  // servicio (no solo su instante de inicio) está libre de otras citas y
-  // cabe antes del cierre — no solo si el propio inicio cae fuera de un
-  // rango ocupado, que es lo que hacía antes y podía ofrecer horas que en
-  // realidad se solapaban con la cita siguiente o se pasaban del cierre.
+  // servicio cabe antes del cierre, no se solapa con otras citas y no
+  // empieza en el pasado.
   private filterAvailable(
-    slots: string[],
-    date: string,
-    closeTime: string,
-    durationMin: number,
+    ctx: DayContext,
+    hours: { openTime: string; closeTime: string },
     appointments: { startTime: Date; endTime: Date }[],
   ): string[] {
-    const [closeH, closeM] = closeTime.split(':').map(Number);
-    const closesAt = new Date(`${date}T00:00:00.000Z`);
-    closesAt.setUTCHours(closeH, closeM, 0, 0);
+    const closesAt = zonedTimeToUtc(ctx.date, hours.closeTime);
 
-    return slots.filter((slot) => {
-      const slotStart = new Date(`${date}T${slot}:00.000Z`);
-      const slotEnd = new Date(slotStart.getTime() + durationMin * 60000);
+    return this.generateSlots(
+      hours.openTime,
+      hours.closeTime,
+      SLOT_STEP_MIN,
+    ).filter((slot) => {
+      const slotStart = zonedTimeToUtc(ctx.date, slot);
+      const slotEnd = new Date(slotStart.getTime() + ctx.durationMin * 60000);
 
-      if (slotEnd > closesAt) return false;
+      if (slotStart <= ctx.now || slotEnd > closesAt) return false;
 
       return !appointments.some(
         (apt) => slotStart < apt.endTime && slotEnd > apt.startTime,

@@ -1,20 +1,44 @@
-// notifications/notifications.service.ts
 import { Injectable, Logger } from '@nestjs/common';
 import { MailService } from '../mail/mail.service';
-import { WhatsappService } from '../whatsapp/whatsapp.service';
+import {
+  WhatsappService,
+  type WhatsappStatus,
+} from '../whatsapp/whatsapp.service';
 
-export interface AppointmentReminderData {
+export interface NotificationRecipient {
   name: string;
   email: string;
   phone?: string | null;
   whatsappOptIn: boolean;
+}
+
+export interface AppointmentNotificationData {
+  client: NotificationRecipient;
   businessName: string;
   employeeName?: string;
   startTime: Date;
 }
 
-export type ReminderChannel = 'whatsapp' | 'email';
+export interface BookingNotificationData extends AppointmentNotificationData {
+  owner: { name: string; email: string };
+}
 
+export type NotificationChannel = 'whatsapp' | 'email';
+
+const errorMessage = (err: unknown) =>
+  err instanceof Error ? err.message : String(err);
+
+/**
+ * Punto único para decidir por qué canal se avisa al cliente.
+ *
+ * - Recordatorios: WhatsApp si el cliente lo aceptó (y hay plantilla); si
+ *   falla o no aplica, email como respaldo. Si el email también falla, el
+ *   error sube para que el cron reintente.
+ * - Reserva y cambios de estado: el email se envía siempre (es el registro
+ *   "formal"); WhatsApp se envía adicionalmente si aplica. Aquí nunca se
+ *   lanza: una notificación fallida no debe tumbar una operación que ya se
+ *   guardó en la base de datos.
+ */
 @Injectable()
 export class NotificationsService {
   private readonly logger = new Logger(NotificationsService.name);
@@ -25,35 +49,99 @@ export class NotificationsService {
   ) {}
 
   async sendAppointmentReminder(
-    data: AppointmentReminderData,
-  ): Promise<ReminderChannel> {
-    // 1. WhatsApp, solo si el usuario dio su consentimiento y tenemos su teléfono
-    if (data.whatsappOptIn && data.phone) {
+    data: AppointmentNotificationData,
+  ): Promise<NotificationChannel> {
+    if (this.wantsWhatsapp(data.client, 'reminder')) {
       try {
-        await this.whatsapp.sendReminder({
-          to: data.phone,
-          name: data.name,
-          businessName: data.businessName,
-          startTime: data.startTime,
-        });
+        await this.whatsapp.sendReminder(this.whatsappData(data));
         return 'whatsapp';
       } catch (err) {
         this.logger.warn(
-          `WhatsApp falló para ${data.email}, se usará email como respaldo: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
+          `WhatsApp falló para ${data.client.email}, se usará email: ${errorMessage(err)}`,
         );
       }
     }
 
-    // 2. Email: canal por defecto o respaldo. Si falla, el error sube al cron
     await this.mail.sendReminder({
-      to: data.email,
-      name: data.name,
+      to: data.client.email,
+      name: data.client.name,
       startTime: data.startTime,
       employeeName: data.employeeName,
       businessName: data.businessName,
     });
     return 'email';
+  }
+
+  async notifyAppointmentBooked(data: BookingNotificationData): Promise<void> {
+    await Promise.all([
+      this.safe('email de reserva al cliente', () =>
+        this.mail.sendAppointmentConfirmationEmail(
+          data.client.email,
+          data.client.name,
+          data.businessName,
+          data.startTime,
+        ),
+      ),
+      this.safe('email de reserva al dueño', () =>
+        this.mail.sendNewBookingOwnerEmail(
+          data.owner.email,
+          data.owner.name,
+          data.businessName,
+          data.client.name,
+          data.startTime,
+        ),
+      ),
+      this.wantsWhatsapp(data.client, 'booked') &&
+        this.safe('WhatsApp de reserva', () =>
+          this.whatsapp.sendBooked(this.whatsappData(data)),
+        ),
+    ]);
+  }
+
+  async notifyAppointmentStatus(
+    data: AppointmentNotificationData,
+    status: WhatsappStatus,
+  ): Promise<void> {
+    await Promise.all([
+      this.safe('email de cambio de estado', () =>
+        this.mail.sendAppointmentStatusEmail(
+          data.client.email,
+          data.client.name,
+          data.businessName,
+          status,
+          data.startTime,
+        ),
+      ),
+      this.wantsWhatsapp(data.client, 'status') &&
+        this.safe('WhatsApp de cambio de estado', () =>
+          this.whatsapp.sendStatus(this.whatsappData(data), status),
+        ),
+    ]);
+  }
+
+  private wantsWhatsapp(
+    client: NotificationRecipient,
+    kind: 'reminder' | 'booked' | 'status',
+  ): boolean {
+    return (
+      client.whatsappOptIn && !!client.phone && this.whatsapp.canSend(kind)
+    );
+  }
+
+  private whatsappData(data: AppointmentNotificationData) {
+    return {
+      to: data.client.phone as string,
+      name: data.client.name,
+      businessName: data.businessName,
+      startTime: data.startTime,
+    };
+  }
+
+  private async safe(label: string, fn: () => Promise<unknown>) {
+    try {
+      await fn();
+    } catch (err) {
+      this.logger.warn(`No se pudo enviar ${label}: ${errorMessage(err)}`);
+    }
   }
 }

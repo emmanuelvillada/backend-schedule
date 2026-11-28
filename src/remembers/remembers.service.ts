@@ -1,28 +1,59 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
-import { MailService } from '../mail/mail.service';
 import { NotificationsService } from '../notifications/notifications.service';
+
+const DEFAULT_LEAD_HOURS = 24;
+
+/**
+ * Envía un recordatorio por cita, REMINDER_HOURS_BEFORE horas antes (24 por
+ * defecto). El cron corre cada 10 minutos y toma todas las citas futuras que
+ * caen dentro de esa ventana y aún no tienen recordatorio, así que una cita
+ * reservada con menos anticipación recibe el aviso en el siguiente ciclo.
+ */
 @Injectable()
 export class RemembersService {
   private readonly logger = new Logger(RemembersService.name);
+  private readonly leadMs: number;
+  private running = false;
 
   constructor(
-    private prisma: PrismaService,
-    private email: MailService,
-    private notifications: NotificationsService,
-  ) {}
+    private readonly prisma: PrismaService,
+    private readonly notifications: NotificationsService,
+    config: ConfigService,
+  ) {
+    const hours = Number(config.get('REMINDER_HOURS_BEFORE'));
+    this.leadMs =
+      (Number.isFinite(hours) && hours > 0 ? hours : DEFAULT_LEAD_HOURS) *
+      60 *
+      60_000;
+  }
 
-  @Cron(CronExpression.EVERY_HOUR)
+  @Cron(CronExpression.EVERY_10_MINUTES, { name: 'appointment-reminders' })
   async sendReminders() {
-    const ahora = new Date();
-    const enUnaHora = new Date(ahora.getTime() + 60 * 60_000);
+    // Evita que dos ciclos se pisen en la misma instancia si uno se demora.
+    if (this.running) return;
+    this.running = true;
+    try {
+      await this.processReminders();
+    } catch (err) {
+      this.logger.error('Error procesando recordatorios', err);
+    } finally {
+      this.running = false;
+    }
+  }
 
-    const candidatas = await this.prisma.appointment.findMany({
+  private async processReminders() {
+    const now = new Date();
+    const until = new Date(now.getTime() + this.leadMs);
+
+    const candidates = await this.prisma.appointment.findMany({
       where: {
         notificationSent: false,
-        status: { not: 'CANCELLED' }, // ajusta al valor real de tu enum AppointmentStatus
-        startTime: { gt: ahora, lte: enUnaHora },
+        status: { in: ['PENDING', 'CONFIRMED'] },
+        startTime: { gt: now, lte: until },
+        client: { isActive: true },
       },
       include: {
         client: {
@@ -31,15 +62,17 @@ export class RemembersService {
         employee: { select: { user: { select: { name: true } } } },
         business: { select: { name: true } },
       },
+      orderBy: { startTime: 'asc' },
     });
 
-    for (const cita of candidatas) {
-      // "Reclamo" atómico: solo una instancia gana, evita duplicados
+    let sent = 0;
+    for (const appointment of candidates) {
+      // "Reclamo" atómico: si hay varias instancias, solo una gana.
       const { count } = await this.prisma.appointment.updateMany({
         where: {
-          id: cita.id,
+          id: appointment.id,
           notificationSent: false,
-          status: { not: 'CANCELLED' }, // por si se canceló entre la consulta y el reclamo
+          status: { in: ['PENDING', 'CONFIRMED'] },
         },
         data: { notificationSent: true },
       });
@@ -47,22 +80,30 @@ export class RemembersService {
 
       try {
         await this.notifications.sendAppointmentReminder({
-          name: cita.client.name ?? 'cliente',
-          email: cita.client.email,
-          phone: cita.client.phone,
-          whatsappOptIn: cita.client.whatsappOptIn,
-          businessName: cita.business.name,
-          employeeName: cita.employee?.user.name,
-          startTime: cita.startTime,
+          client: {
+            name: appointment.client.name || 'cliente',
+            email: appointment.client.email,
+            phone: appointment.client.phone,
+            whatsappOptIn: appointment.client.whatsappOptIn,
+          },
+          businessName: appointment.business.name,
+          employeeName: appointment.employee?.user.name,
+          startTime: appointment.startTime,
         });
+        sent++;
       } catch (err) {
-        // Si falla el envío, liberamos la cita para reintentar en el próximo ciclo
+        // Se libera la cita para reintentar en el próximo ciclo.
         await this.prisma.appointment.update({
-          where: { id: cita.id },
+          where: { id: appointment.id },
           data: { notificationSent: false },
         });
-        this.logger.error(`Fallo recordatorio de la cita ${cita.id}`, err);
+        this.logger.error(
+          `Falló el recordatorio de la cita ${appointment.id}`,
+          err instanceof Error ? err.stack : err,
+        );
       }
     }
+
+    if (sent > 0) this.logger.log(`Recordatorios enviados: ${sent}`);
   }
 }

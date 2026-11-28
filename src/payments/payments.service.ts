@@ -16,7 +16,7 @@ import {
 import { createHmac, timingSafeEqual } from 'crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { AuthUser } from 'src/auth/types/auth-user.type';
-import { MailService } from 'src/mail/mail.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 
 const PAYABLE_STATUSES = ['PENDING', 'CONFIRMED'];
 
@@ -29,7 +29,7 @@ export class PaymentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
-    private readonly mailService: MailService,
+    private readonly notifications: NotificationsService,
   ) {
     const accessToken = this.configService.get<string>(
       'MERCADOPAGO_ACCESS_TOKEN',
@@ -248,30 +248,36 @@ export class PaymentsService {
   }
 
   private async confirmAppointment(appointmentId: string) {
-    const appointment = await this.prisma.appointment.findUnique({
-      where: { id: appointmentId },
-      include: { client: true, business: true },
-    });
-    if (!appointment || appointment.status !== 'PENDING') return;
-
-    await this.prisma.appointment.update({
-      where: { id: appointmentId },
+    // UPDATE condicional: MercadoPago puede reenviar el mismo webhook varias
+    // veces (o en paralelo); solo la primera confirma y notifica.
+    const { count } = await this.prisma.appointment.updateMany({
+      where: { id: appointmentId, status: 'PENDING' },
       data: { status: 'CONFIRMED' },
     });
+    if (count === 0) return;
 
-    try {
-      await this.mailService.sendAppointmentStatusEmail(
-        appointment.client.email,
-        appointment.client.name,
-        appointment.business.name,
-        'CONFIRMED',
-        appointment.startTime,
-      );
-    } catch (error) {
-      this.logger.warn(
-        `No se pudo notificar la confirmación por pago: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+    const appointment = await this.prisma.appointment.findUnique({
+      where: { id: appointmentId },
+      include: {
+        client: {
+          select: { name: true, email: true, phone: true, whatsappOptIn: true },
+        },
+        business: { select: { name: true } },
+        employee: { select: { user: { select: { name: true } } } },
+      },
+    });
+    if (!appointment) return;
+
+    // NotificationsService nunca lanza en este método (email + WhatsApp).
+    await this.notifications.notifyAppointmentStatus(
+      {
+        client: appointment.client,
+        businessName: appointment.business.name,
+        employeeName: appointment.employee?.user.name,
+        startTime: appointment.startTime,
+      },
+      'CONFIRMED',
+    );
   }
 
   private ensureClient(): MercadoPagoConfig {

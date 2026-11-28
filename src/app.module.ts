@@ -13,11 +13,11 @@ import { ReviewsModule } from './reviews/reviews.module';
 import { EmployeesModule } from './employees/employees.module';
 import { PaymentsModule } from './payments/payments.module';
 import { AdminModule } from './admin/admin.module';
-import { MailService } from './mail/mail.service';
 import { ConfigModule } from '@nestjs/config';
 import { MailModule } from './mail/mail.module';
 import Joi from 'joi';
-import { ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ScheduleModule } from '@nestjs/schedule';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { RemembersModule } from './remembers/remembers.module';
 import { WhatsappModule } from './whatsapp/whatsapp.module';
@@ -42,10 +42,30 @@ import { NotificationsModule } from './notifications/notifications.module';
       validationSchema: Joi.object({
         RESEND_API_KEY: Joi.string().required(),
         MAIL_FROM: Joi.string().required(),
-        FRONTEND_URL: Joi.string().uri().required(),
+        FRONTEND_URL: Joi.string().required(),
+        // WhatsApp Cloud API (opcional: sin credenciales se usa solo email)
+        WHATSAPP_API_VERSION: Joi.string().default('v21.0'),
+        WHATSAPP_PHONE_NUMBER_ID: Joi.string().optional(),
+        WHATSAPP_TOKEN: Joi.string().optional(),
+        WHATSAPP_APP_SECRET: Joi.string().optional(),
+        WHATSAPP_VERIFY_TOKEN: Joi.string().optional(),
+        WHATSAPP_TEMPLATE_LANG: Joi.string().default('es'),
+        WHATSAPP_TEMPLATE_REMINDER: Joi.string().default(
+          'appointment_reminder',
+        ),
+        WHATSAPP_TEMPLATE_BOOKED: Joi.string().optional().allow(''),
+        WHATSAPP_TEMPLATE_STATUS: Joi.string().optional().allow(''),
+        WHATSAPP_DEFAULT_COUNTRY_CODE: Joi.string()
+          .pattern(/^\d{1,3}$/)
+          .default('57'),
+        REMINDER_HOURS_BEFORE: Joi.number().positive().default(24),
       }),
+      validationOptions: { allowUnknown: true },
     }),
-    ThrottlerModule.forRoot([{ ttl: 60000, limit: 10 }]),
+    // Límite general por IP; las rutas sensibles (login, registro, reservas…)
+    // lo endurecen con @Throttle y los webhooks lo saltan con @SkipThrottle.
+    ThrottlerModule.forRoot([{ ttl: 60000, limit: 120 }]),
+    ScheduleModule.forRoot(),
     RemembersModule,
     NotificationsModule,
     WhatsappModule,
@@ -57,10 +77,14 @@ import { NotificationsModule } from './notifications/notifications.module';
       useClass: JwtAuthGuard, // Guard global
     },
     {
+      // Sin este guard los decoradores @Throttle no tienen ningún efecto.
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
+    {
       provide: APP_FILTER,
       useClass: AllExceptionsFilter, // Filtro global de excepciones
     },
-    MailService,
   ],
 })
 export class AppModule {}

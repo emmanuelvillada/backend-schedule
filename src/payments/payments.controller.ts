@@ -7,6 +7,7 @@ import {
   Headers,
   UseGuards,
 } from '@nestjs/common';
+import { SkipThrottle } from '@nestjs/throttler';
 import { PaymentsService } from './payments.service';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
 import { Roles } from 'src/auth/decorators/roles.decorator';
@@ -39,6 +40,7 @@ export class PaymentsController {
   // MercadoPago llama a esta URL sin JWT; se autentica verificando la firma
   // HMAC de x-signature (ver PaymentsService.handleWebhook).
   @Public()
+  @SkipThrottle() // MercadoPago reintenta en ráfagas
   @Post('webhook')
   handleWebhook(
     @Query('data.id') dataId: string | undefined,

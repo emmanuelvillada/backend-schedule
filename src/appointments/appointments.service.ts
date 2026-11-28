@@ -1,21 +1,24 @@
 import {
   Injectable,
-  Logger,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
 } from '@nestjs/common';
+import { AppointmentStatus, Prisma } from '@prisma/client';
+import { ConfigService } from '@nestjs/config';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CreateAppointmentDto } from './dto/create-appointment.dto';
 import { UpdateAppointmentStatusDto } from './dto/update-appointment-status.dto';
 import { AuthUser } from 'src/auth/types/auth-user.type';
 import { SchedulesService } from 'src/schedules/schedules.service';
-import { MailService } from 'src/mail/mail.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 import { GetStatsQueryDto } from './dto/get-stats-query.dto';
+import { clientCancelError, transitionError } from './appointment-status.rules';
+import { addDays, getZonedParts, zonedTimeToUtc } from 'src/common/utils/date';
 
 const BUSINESS_WITH_OWNER = { business: { include: { owner: true } } };
 
-const STATS_TIMEZONE = 'America/Bogota';
 const STATUS_ORDER = [
   'PENDING',
   'CONFIRMED',
@@ -25,23 +28,9 @@ const STATUS_ORDER = [
 const TOP_SERVICES_LIMIT = 5;
 
 // El servidor corre en UTC (Cloud Run); los negocios operan en hora de
-// Colombia, así que agrupar "por día" o "por hora" en UTC les mostraría
-// estadísticas desfasadas varias horas respecto a su reloj real.
-function bogotaDateKey(date: Date): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: STATS_TIMEZONE }).format(
-    date,
-  );
-}
-
-function bogotaHour(date: Date): number {
-  return Number(
-    new Intl.DateTimeFormat('en-US', {
-      timeZone: STATS_TIMEZONE,
-      hour: 'numeric',
-      hourCycle: 'h23',
-    }).format(date),
-  );
-}
+// Colombia, así que se agrupa "por día" y "por hora" en hora local.
+const bogotaDateKey = (date: Date) => getZonedParts(date).date;
+const bogotaHour = (date: Date) => Math.floor(getZonedParts(date).minutes / 60);
 
 // Include completo usado por cualquier endpoint que devuelva una cita ya
 // creada (findOne, cancel, updateStatus): el frontend necesita servicios,
@@ -49,36 +38,74 @@ function bogotaHour(date: Date): number {
 // la tarjeta de la cita sin pedir datos adicionales.
 const FULL_APPOINTMENT_INCLUDE = {
   services: { include: { service: true } },
-  client: { select: { id: true, name: true, email: true, phone: true } },
+  client: {
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      phone: true,
+      whatsappOptIn: true,
+    },
+  },
   employee: { include: { user: true } },
   payment: true,
   ...BUSINESS_WITH_OWNER,
 };
 
+interface NotifiableAppointment {
+  startTime: Date;
+  client: {
+    email: string;
+    name: string;
+    phone: string | null;
+    whatsappOptIn: boolean;
+  };
+  business: { name: string };
+  employee?: { user: { name: string } } | null;
+}
+
 @Injectable()
 export class AppointmentsService {
-  private readonly logger = new Logger(AppointmentsService.name);
+  private readonly clientCancelMinHours: number;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly schedulesService: SchedulesService,
-    private readonly mailService: MailService,
-  ) {}
+    private readonly notifications: NotificationsService,
+    config: ConfigService,
+  ) {
+    const hours = Number(config.get('CLIENT_CANCEL_MIN_HOURS') ?? 0);
+    this.clientCancelMinHours = Number.isFinite(hours) && hours > 0 ? hours : 0;
+  }
 
   async create(dto: CreateAppointmentDto, user: AuthUser) {
-    // 0. Un CLIENT solo puede reservar para sí mismo; solo el negocio (dueño
-    // o empleado) o un admin pueden reservar a nombre de otro cliente
-    // (ej. un walk-in que no tiene cuenta y llama por teléfono).
-    const clientId = user.role === 'CLIENT' ? user.id : dto.clientId;
-
-    // 1. Obtener servicios y calcular duración total
-    const services = await this.prisma.service.findMany({
-      where: { id: { in: dto.serviceIds }, isActive: true },
+    // 0. El negocio debe existir y estar activo.
+    const business = await this.prisma.business.findUnique({
+      where: { id: dto.businessId },
+      select: { isActive: true, ownerId: true },
     });
+    if (!business || !business.isActive) {
+      throw new BadRequestException('El negocio no existe o no está activo');
+    }
 
-    if (services.length !== dto.serviceIds.length) {
+    // 1. Un CLIENT solo puede reservar para sí mismo. Un dueño solo puede
+    // reservar a nombre de otro cliente (ej. un walk-in que llama por
+    // teléfono) en su propio negocio; en uno ajeno, solo para sí mismo.
+    const clientId = await this.resolveClientId(dto, user, business.ownerId);
+
+    // 2. Servicios: deben existir, estar activos y ser DE ESTE negocio
+    // (si no, se podría armar una cita con precios de otro negocio).
+    const serviceIds = [...new Set(dto.serviceIds)];
+    const services = await this.prisma.service.findMany({
+      where: {
+        id: { in: serviceIds },
+        businessId: dto.businessId,
+        isActive: true,
+      },
+    });
+    if (serviceIds.length === 0 || services.length !== serviceIds.length) {
       throw new BadRequestException(
-        'One or more services are invalid or inactive',
+        'Uno o más servicios no son válidos, están inactivos o no pertenecen a este negocio',
       );
     }
 
@@ -86,54 +113,101 @@ export class AppointmentsService {
     const startTime = new Date(dto.startTime);
     const endTime = new Date(startTime.getTime() + totalDuration * 60000);
 
-    // 2. Rechazar si el negocio marcó ese día como cerrado (vacaciones,
-    // festivos, etc.) — no solo confiar en que el frontend deshabilitó la
-    // fecha, un cliente podría mandar la reserva directo a la API.
-    const dateStr = startTime.toISOString().slice(0, 10);
-    if (await this.schedulesService.isClosed(dto.businessId, dateStr)) {
+    if (startTime.getTime() <= Date.now()) {
+      throw new BadRequestException('No puedes reservar en una hora pasada');
+    }
+
+    // 3. Rechazar si el negocio marcó ese día como cerrado (vacaciones,
+    // festivos, etc.). El día se calcula en la hora local del negocio.
+    const local = getZonedParts(startTime);
+    if (await this.schedulesService.isClosed(dto.businessId, local.date)) {
       throw new BadRequestException('El negocio no atiende ese día');
     }
 
-    // 3. Resolver con qué trabajador queda la cita (o ninguno, si el
-    // negocio no tiene trabajadores) validando disponibilidad real.
-    const employeeId = await this.resolveEmployee(dto, startTime, endTime);
+    // 4–6. Verificar disponibilidad y crear la cita dentro de una
+    // transacción con un lock por negocio: sin esto, dos reservas
+    // simultáneas podían pasar ambas el chequeo de conflicto y quedar en la
+    // misma franja. El lock (pg_advisory_xact_lock) se libera solo al
+    // terminar la transacción y funciona con PgBouncer en modo transacción.
+    const appointment = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`appointments:${dto.businessId}`}))`;
 
-    // 3.5. Rechazar si la cita completa (con la duración real de los
-    // servicios elegidos) no cabe dentro del horario de atención — no solo
-    // confiar en que el listado de horarios disponibles ya la haya filtrado,
-    // un cliente podría mandar cualquier hora directo a la API.
-    const hours = await this.schedulesService.getOpenHours(
-      dto.businessId,
-      employeeId,
-      startTime.getUTCDay(),
-    );
-    if (!hours || !this.isWithinHours(startTime, endTime, hours)) {
-      throw new BadRequestException(
-        'El horario seleccionado está fuera del horario de atención',
-      );
-    }
-
-    // 4. Crear appointment con sus servicios
-    const appointment = await this.prisma.appointment.create({
-      data: {
+      // 4. Resolver con qué trabajador queda la cita (o ninguno, si el
+      // negocio no tiene trabajadores) validando disponibilidad real.
+      const employeeId = await this.resolveEmployee(
+        dto,
         startTime,
         endTime,
-        businessId: dto.businessId,
-        clientId,
+        tx,
+      );
+
+      // 5. Rechazar si la cita completa (con la duración real de los
+      // servicios elegidos) no cabe dentro del horario de atención — un
+      // cliente podría mandar cualquier hora directo a la API.
+      const hours = await this.schedulesService.getOpenHours(
+        dto.businessId,
         employeeId,
-        services: {
-          create: services.map((s) => ({
-            serviceId: s.id,
-            priceAtTime: s.price,
-          })),
+        local.dayOfWeek,
+      );
+      if (
+        !hours ||
+        !this.schedulesService.isWithinHours(startTime, endTime, hours)
+      ) {
+        throw new BadRequestException(
+          'El horario seleccionado está fuera del horario de atención',
+        );
+      }
+
+      // 6. Crear appointment con sus servicios
+      return tx.appointment.create({
+        data: {
+          startTime,
+          endTime,
+          businessId: dto.businessId,
+          clientId,
+          employeeId,
+          services: {
+            create: services.map((s) => ({
+              serviceId: s.id,
+              priceAtTime: s.price,
+            })),
+          },
         },
-      },
-      include: FULL_APPOINTMENT_INCLUDE,
+        include: FULL_APPOINTMENT_INCLUDE,
+      });
     });
 
+    // Fuera de la transacción: no retener el lock mientras se envían
+    // correos o WhatsApp.
     await this.notifyBooked(appointment);
 
     return appointment;
+  }
+
+  private async resolveClientId(
+    dto: CreateAppointmentDto,
+    user: AuthUser,
+    businessOwnerId: string,
+  ): Promise<string> {
+    if (user.role === 'CLIENT') return user.id;
+
+    const clientId = dto.clientId ?? user.id;
+    if (clientId === user.id) return clientId;
+
+    if (user.role === 'BUSINESS_OWNER' && businessOwnerId !== user.id) {
+      throw new ForbiddenException(
+        'Solo puedes reservar a nombre de otros clientes en tu propio negocio',
+      );
+    }
+
+    const client = await this.prisma.user.findUnique({
+      where: { id: clientId },
+      select: { isActive: true },
+    });
+    if (!client || !client.isActive) {
+      throw new BadRequestException('El cliente no existe o está inactivo');
+    }
+    return clientId;
   }
 
   // Si el cliente eligió un trabajador, valida que sea de ese negocio y que
@@ -144,9 +218,10 @@ export class AppointmentsService {
     dto: CreateAppointmentDto,
     startTime: Date,
     endTime: Date,
+    db: Prisma.TransactionClient,
   ): Promise<string | null> {
     if (dto.employeeId) {
-      const employee = await this.prisma.employee.findUnique({
+      const employee = await db.employee.findUnique({
         where: { id: dto.employeeId },
       });
       if (!employee || employee.businessId !== dto.businessId) {
@@ -155,36 +230,38 @@ export class AppointmentsService {
         );
       }
 
-      const conflict = await this.prisma.appointment.findFirst({
+      const conflict = await db.appointment.findFirst({
         where: {
           employeeId: dto.employeeId,
           status: { in: ['PENDING', 'CONFIRMED'] },
-          OR: [{ startTime: { lt: endTime }, endTime: { gt: startTime } }],
+          startTime: { lt: endTime },
+          endTime: { gt: startTime },
         },
       });
       if (conflict) {
         throw new BadRequestException(
-          'The selected time slot is not available',
+          'El horario seleccionado ya no está disponible',
         );
       }
       return dto.employeeId;
     }
 
-    const employeeCount = await this.prisma.employee.count({
+    const employeeCount = await db.employee.count({
       where: { businessId: dto.businessId },
     });
 
     if (employeeCount === 0) {
-      const conflict = await this.prisma.appointment.findFirst({
+      const conflict = await db.appointment.findFirst({
         where: {
           businessId: dto.businessId,
           status: { in: ['PENDING', 'CONFIRMED'] },
-          OR: [{ startTime: { lt: endTime }, endTime: { gt: startTime } }],
+          startTime: { lt: endTime },
+          endTime: { gt: startTime },
         },
       });
       if (conflict) {
         throw new BadRequestException(
-          'The selected time slot is not available',
+          'El horario seleccionado ya no está disponible',
         );
       }
       return null;
@@ -195,27 +272,14 @@ export class AppointmentsService {
         dto.businessId,
         startTime,
         endTime,
+        db,
       );
     if (!availableEmployeeId) {
-      throw new BadRequestException('The selected time slot is not available');
+      throw new BadRequestException(
+        'El horario seleccionado ya no está disponible',
+      );
     }
     return availableEmployeeId;
-  }
-
-  private isWithinHours(
-    startTime: Date,
-    endTime: Date,
-    hours: { openTime: string; closeTime: string },
-  ): boolean {
-    const [openH, openM] = hours.openTime.split(':').map(Number);
-    const [closeH, closeM] = hours.closeTime.split(':').map(Number);
-
-    const opensAt = new Date(startTime);
-    opensAt.setUTCHours(openH, openM, 0, 0);
-    const closesAt = new Date(startTime);
-    closesAt.setUTCHours(closeH, closeM, 0, 0);
-
-    return startTime >= opensAt && endTime <= closesAt;
   }
 
   async findAllByBusiness(businessId: string, user: AuthUser) {
@@ -244,9 +308,9 @@ export class AppointmentsService {
     await this.ensureBusinessAccess(businessId, user);
 
     const days = query.days ?? 30;
-    const since = new Date();
-    since.setDate(since.getDate() - (days - 1));
-    since.setHours(0, 0, 0, 0);
+    // Desde la medianoche local de hace (days - 1) días.
+    const firstDay = addDays(getZonedParts(new Date()).date, -(days - 1));
+    const since = zonedTimeToUtc(firstDay, '00:00');
 
     const appointments = await this.prisma.appointment.findMany({
       where: { businessId, startTime: { gte: since } },
@@ -327,9 +391,7 @@ export class AppointmentsService {
       appointments: number;
     }[] = [];
     for (let i = 0; i < days; i++) {
-      const day = new Date(since);
-      day.setDate(day.getDate() + i);
-      const key = bogotaDateKey(day);
+      const key = addDays(firstDay, i);
       const entry = revenueByDayMap.get(key);
       revenueByDay.push({
         date: key,
@@ -438,30 +500,58 @@ export class AppointmentsService {
     user: AuthUser,
   ) {
     const appointment = await this.findOne(id, user);
-    const updated = await this.prisma.appointment.update({
-      where: { id },
-      data: { status: dto.status },
-      include: FULL_APPOINTMENT_INCLUDE,
-    });
+    if (dto.status === appointment.status) return appointment; // no-op
 
-    if (dto.status === 'CONFIRMED' || dto.status === 'COMPLETED') {
-      await this.notifyStatus(appointment, dto.status);
-    }
+    const error = transitionError(appointment, dto.status);
+    if (error) throw new BadRequestException(error);
 
-    return updated;
+    // transitionError ya descartó PENDING (ningún estado vuelve a PENDING)
+    return this.applyTransition(
+      appointment,
+      dto.status as Exclude<AppointmentStatus, 'PENDING'>,
+    );
   }
 
   async cancel(id: string, user: AuthUser) {
     const appointment = await this.findOne(id, user);
-    const updated = await this.prisma.appointment.update({
-      where: { id },
-      data: { status: 'CANCELLED' },
+    if (appointment.status === 'CANCELLED') return appointment; // no-op
+
+    const error =
+      transitionError(appointment, 'CANCELLED') ??
+      (user.role === 'CLIENT'
+        ? clientCancelError(appointment.startTime, this.clientCancelMinHours)
+        : null);
+    if (error) throw new BadRequestException(error);
+
+    return this.applyTransition(appointment, 'CANCELLED');
+  }
+
+  // El UPDATE es condicional al estado que se leyó: si otra petición lo
+  // cambió en el medio (ej. el cliente cancela mientras el dueño confirma),
+  // no se pisa y no se mandan notificaciones contradictorias.
+  private async applyTransition(
+    appointment: NotifiableAppointment & {
+      id: string;
+      status: AppointmentStatus;
+    },
+    next: 'CONFIRMED' | 'CANCELLED' | 'COMPLETED',
+  ) {
+    const { count } = await this.prisma.appointment.updateMany({
+      where: { id: appointment.id, status: appointment.status },
+      data: { status: next },
+    });
+    if (count === 0) {
+      throw new ConflictException(
+        'La cita cambió de estado mientras tanto; recarga e inténtalo de nuevo',
+      );
+    }
+
+    await this.notifyStatus(appointment, next);
+
+    return this.prisma.appointment.findUniqueOrThrow({
+      where: { id: appointment.id },
       include: FULL_APPOINTMENT_INCLUDE,
     });
-
-    await this.notifyStatus(appointment, 'CANCELLED');
-
-    return updated;
   }
 
   // Cliente dueño de la cita, o dueño/empleado del negocio, o admin.
@@ -481,54 +571,38 @@ export class AppointmentsService {
     await this.ensureBusinessAccess(appointment.businessId, user);
   }
 
-  // Los correos nunca deben tumbar una operación que ya tuvo éxito en la
-  // base de datos — si Resend falla, solo lo logueamos.
-  private async notifyBooked(appointment: {
-    startTime: Date;
-    client: { email: string; name: string };
-    business: { name: string; owner: { email: string; name: string } };
-  }) {
-    try {
-      await this.mailService.sendAppointmentConfirmationEmail(
-        appointment.client.email,
-        appointment.client.name,
-        appointment.business.name,
-        appointment.startTime,
-      );
-      await this.mailService.sendNewBookingOwnerEmail(
-        appointment.business.owner.email,
-        appointment.business.owner.name,
-        appointment.business.name,
-        appointment.client.name,
-        appointment.startTime,
-      );
-    } catch (error) {
-      this.logger.warn(
-        `No se pudo notificar la nueva cita: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+  // NotificationsService nunca lanza en estos métodos: si un canal falla,
+  // solo se loguea y la operación ya guardada en la base no se ve afectada.
+  private notifyBooked(
+    appointment: NotifiableAppointment & {
+      business: { owner: { email: string; name: string } };
+    },
+  ) {
+    return this.notifications.notifyAppointmentBooked({
+      ...this.notificationData(appointment),
+      owner: {
+        email: appointment.business.owner.email,
+        name: appointment.business.owner.name,
+      },
+    });
   }
 
-  private async notifyStatus(
-    appointment: {
-      startTime: Date;
-      client: { email: string; name: string };
-      business: { name: string };
-    },
+  private notifyStatus(
+    appointment: NotifiableAppointment,
     status: 'CONFIRMED' | 'CANCELLED' | 'COMPLETED',
   ) {
-    try {
-      await this.mailService.sendAppointmentStatusEmail(
-        appointment.client.email,
-        appointment.client.name,
-        appointment.business.name,
-        status,
-        appointment.startTime,
-      );
-    } catch (error) {
-      this.logger.warn(
-        `No se pudo notificar el cambio de estado: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+    return this.notifications.notifyAppointmentStatus(
+      this.notificationData(appointment),
+      status,
+    );
+  }
+
+  private notificationData(appointment: NotifiableAppointment) {
+    return {
+      client: appointment.client,
+      businessName: appointment.business.name,
+      employeeName: appointment.employee?.user.name,
+      startTime: appointment.startTime,
+    };
   }
 }

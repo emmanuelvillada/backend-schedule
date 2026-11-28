@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { PaymentsService } from './payments.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { MailService } from '../mail/mail.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 describe('PaymentsService', () => {
   let service: PaymentsService;
@@ -13,7 +13,7 @@ describe('PaymentsService', () => {
         PaymentsService,
         { provide: PrismaService, useValue: {} },
         { provide: ConfigService, useValue: { get: () => undefined } },
-        { provide: MailService, useValue: {} },
+        { provide: NotificationsService, useValue: {} },
       ],
     }).compile();
 

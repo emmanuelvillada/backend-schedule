@@ -18,6 +18,7 @@ import { Public } from './decorators/public.decorator';
 import { Throttle } from '@nestjs/throttler';
 import { GoogleProfile } from './google.strategy';
 import { VerifyEmailDto } from './dto/verify-email.dto';
+import { ForgotPasswordDto } from './dto/forgot-password.dto';
 
 interface AuthRequest extends Request {
   user: {
@@ -98,7 +99,7 @@ export class AuthController {
   @Throttle({ default: { limit: 3, ttl: 60000 } }) // 3 por minuto: evita spam/enumeración
   @Public()
   @Post('forgot-password')
-  async forgotPassword(@Body() dto: { email: string }) {
+  async forgotPassword(@Body() dto: ForgotPasswordDto) {
     await this.authService.forgotPassword(dto.email);
     return { message: 'Instrucciones para restablecer contraseña enviadas' };
   }
