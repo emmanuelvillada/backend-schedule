@@ -6,7 +6,13 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'node_modules/**'],
+    // eslint.config.mjs no está en tsconfig y el parser con tipos lo rechaza
+    ignores: [
+      'dist/**',
+      'node_modules/**',
+      'generated/**',
+      'eslint.config.mjs',
+    ],
   },
 
   eslint.configs.recommended,
