@@ -9,9 +9,10 @@ import cookieParser from 'cookie-parser';
  * validación, cookies, proxy).
  */
 export function configureApp(app: NestExpressApplication) {
-  // Detrás del proxy de Cloud Run: usar la IP real del cliente
-  // (X-Forwarded-For) para el rate limiting, no la del balanceador.
-  app.set('trust proxy', 1);
+  // Cuántos proxies hay delante (Cloud Run = 1; Vercel rewrite + Cloud Run
+  // = 2), para que req.ip sea la IP real del cliente y el rate limiting no
+  // trate a todos los usuarios como una sola IP.
+  app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS ?? 1));
 
   app.use(cookieParser());
 

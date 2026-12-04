@@ -1,9 +1,11 @@
 name: CI
 
 on:
+  # En master el CI lo ejecuta deploy.yml (workflow_call) antes de desplegar.
   push:
-    branches: [master, develop]
+    branches: [develop]
   pull_request:
+  workflow_call:
 
 concurrency:
   group: ci-${{ github.ref }}

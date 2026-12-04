@@ -40,15 +40,16 @@ import { NotificationsModule } from './notifications/notifications.module';
     ConfigModule.forRoot({
       isGlobal: true,
       validationSchema: Joi.object({
+        JWT_SECRET: Joi.string().required(),
         RESEND_API_KEY: Joi.string().required(),
         MAIL_FROM: Joi.string().required(),
         FRONTEND_URL: Joi.string().required(),
         // WhatsApp Cloud API (opcional: sin credenciales se usa solo email)
         WHATSAPP_API_VERSION: Joi.string().default('v21.0'),
-        WHATSAPP_PHONE_NUMBER_ID: Joi.string().optional(),
-        WHATSAPP_TOKEN: Joi.string().optional(),
-        WHATSAPP_APP_SECRET: Joi.string().optional(),
-        WHATSAPP_VERIFY_TOKEN: Joi.string().optional(),
+        WHATSAPP_PHONE_NUMBER_ID: Joi.string().optional().allow(''),
+        WHATSAPP_TOKEN: Joi.string().optional().allow(''),
+        WHATSAPP_APP_SECRET: Joi.string().optional().allow(''),
+        WHATSAPP_VERIFY_TOKEN: Joi.string().optional().allow(''),
         WHATSAPP_TEMPLATE_LANG: Joi.string().default('es'),
         WHATSAPP_TEMPLATE_REMINDER: Joi.string().default(
           'appointment_reminder',
@@ -59,6 +60,17 @@ import { NotificationsModule } from './notifications/notifications.module';
           .pattern(/^\d{1,3}$/)
           .default('57'),
         REMINDER_HOURS_BEFORE: Joi.number().positive().default(24),
+        CLIENT_CANCEL_MIN_HOURS: Joi.number().min(0).default(0),
+        // 'log' imprime los correos en consola en vez de enviarlos
+        MAIL_TRANSPORT: Joi.string().valid('resend', 'log').default('resend'),
+        // Cookie de sesión: 'none' solo si front y back están en sitios
+        // distintos (requiere HTTPS). Ver docs/despliegue.md.
+        COOKIE_SAMESITE: Joi.string()
+          .valid('lax', 'strict', 'none')
+          .default('lax'),
+        COOKIE_DOMAIN: Joi.string().optional().allow(''),
+        // Proxies delante de la app: 1 = Cloud Run; 2 = Vercel → Cloud Run
+        TRUST_PROXY_HOPS: Joi.number().integer().min(0).default(1),
       }),
       validationOptions: { allowUnknown: true },
     }),

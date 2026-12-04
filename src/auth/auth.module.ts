@@ -14,7 +14,10 @@ import { MailService } from 'src/mail/mail.service';
     PassportModule,
     JwtModule.register({
       secret: process.env.JWT_SECRET,
-      signOptions: { expiresIn: process.env.JWT_EXPIRES_IN as StringValue },
+      // Por defecto igual que la cookie (7 días); sin valor, firmar el JWT falla
+      signOptions: {
+        expiresIn: (process.env.JWT_EXPIRES_IN || '7d') as StringValue,
+      },
     }),
   ],
   controllers: [AuthController],

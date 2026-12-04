@@ -8,7 +8,7 @@ import {
   Req,
 } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
-import type { Response, Request } from 'express';
+import type { CookieOptions, Response, Request } from 'express';
 import { AuthService } from './auth.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
@@ -86,7 +86,8 @@ export class AuthController {
   @Public()
   @Post('logout')
   logout(@Res({ passthrough: true }) res: Response) {
-    res.clearCookie('token');
+    // Debe llevar las mismas opciones con que se creó o el navegador no la borra
+    res.clearCookie('token', this.cookieOptions());
     return { message: 'Logout exitoso' };
   }
 
@@ -126,10 +127,23 @@ export class AuthController {
 
   private setTokenCookie(res: Response, token: string) {
     res.cookie('token', token, {
-      httpOnly: true, // No accesible desde JS
-      secure: process.env.NODE_ENV === 'production', // Solo HTTPS en prod
-      sameSite: 'lax', // Protección CSRF básica
+      ...this.cookieOptions(),
       maxAge: 7 * 24 * 60 * 60 * 1000, // 7 días en ms
     });
+  }
+
+  private cookieOptions(): CookieOptions {
+    const sameSite = (process.env.COOKIE_SAMESITE ?? 'lax') as
+      | 'lax'
+      | 'strict'
+      | 'none';
+    return {
+      httpOnly: true, // No accesible desde JS
+      // SameSite=None exige Secure; en producción siempre HTTPS
+      secure: process.env.NODE_ENV === 'production' || sameSite === 'none',
+      sameSite, // 'lax' = protección CSRF básica
+      domain: process.env.COOKIE_DOMAIN || undefined,
+      path: '/',
+    };
   }
 }

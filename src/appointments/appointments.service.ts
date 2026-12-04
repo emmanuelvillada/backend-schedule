@@ -275,8 +275,9 @@ export class AppointmentsService {
         db,
       );
     if (!availableEmployeeId) {
+      // Puede ser que todos estén ocupados o que nadie atienda a esa hora.
       throw new BadRequestException(
-        'El horario seleccionado ya no está disponible',
+        'No hay trabajadores disponibles en ese horario (ocupado o fuera del horario de atención)',
       );
     }
     return availableEmployeeId;

@@ -31,14 +31,21 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#039;');
 }
 
+// Las fechas terminan en "a. m."/"p. m.": no agregar otro punto.
+const endSentence = (s: string) => (s.endsWith('.') ? s : `${s}.`);
+
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
   private readonly resend: Resend;
   private readonly mailFrom: string;
   private readonly frontendUrl: string;
+  // 'log' = no envía nada, solo imprime el correo en consola (desarrollo).
+  private readonly logOnly: boolean;
 
   constructor(private readonly configService: ConfigService) {
+    this.logOnly = this.configService.get<string>('MAIL_TRANSPORT') === 'log';
+
     const apiKey = this.configService.get<string>('RESEND_API_KEY');
 
     if (!apiKey) {
@@ -61,6 +68,13 @@ export class MailService {
   }
 
   async sendEmail(options: SendEmailOptions) {
+    if (this.logOnly) {
+      this.logger.log(
+        `[MAIL_TRANSPORT=log] Para: ${options.to} | Asunto: ${options.subject}\n${options.text ?? options.html}`,
+      );
+      return { id: 'logged' };
+    }
+
     try {
       const { data, error } = await this.resend.emails.send({
         from: this.mailFrom,
@@ -191,10 +205,10 @@ export class MailService {
       subject: `Cita confirmada en ${businessName}`,
       html: this.buildLayout(`
         <h2>Hola ${safeName}</h2>
-        <p>Tu cita en <strong>${safeBusiness}</strong> quedó agendada para el ${dateLabel}.</p>
+        <p>Tu cita en <strong>${safeBusiness}</strong> quedó agendada para el ${endSentence(dateLabel)}</p>
         <p>Te avisaremos por acá si algo cambia.</p>
       `),
-      text: `Hola ${clientName}. Tu cita en ${businessName} quedó agendada para el ${dateLabel}.`,
+      text: `Hola ${clientName}. Tu cita en ${businessName} quedó agendada para el ${endSentence(dateLabel)}`,
     });
   }
 
@@ -214,9 +228,9 @@ export class MailService {
       subject: `Nueva cita en ${businessName}`,
       html: this.buildLayout(`
         <h2>Hola ${safeOwner}</h2>
-        <p><strong>${safeClient}</strong> reservó una cita en ${businessName} para el ${dateLabel}.</p>
+        <p><strong>${safeClient}</strong> reservó una cita en ${businessName} para el ${endSentence(dateLabel)}</p>
       `),
-      text: `Hola ${ownerName}. ${clientName} reservó una cita en ${businessName} para el ${dateLabel}.`,
+      text: `Hola ${ownerName}. ${clientName} reservó una cita en ${businessName} para el ${endSentence(dateLabel)}`,
     });
   }
 
@@ -274,10 +288,10 @@ export class MailService {
         : 'Recordatorio de cita',
       html: this.buildLayout(`
         <h2>Hola ${escapeHtml(name)}</h2>
-        <p>Te recordamos que tienes una cita${withWhomHtml}${whereHtml} el ${dateLabel}.</p>
+        <p>Te recordamos que tienes una cita${withWhomHtml}${whereHtml} el ${endSentence(dateLabel)}</p>
         <p>Si no puedes asistir, cancélala desde la aplicación para liberar el horario.</p>
       `),
-      text: `Hola ${name}. Te recordamos que tienes una cita${withWhom}${where} el ${dateLabel}. Si no puedes asistir, cancélala desde la aplicación.`,
+      text: `Hola ${name}. Te recordamos que tienes una cita${withWhom}${where} el ${endSentence(dateLabel)} Si no puedes asistir, cancélala desde la aplicación.`,
     });
   }
 

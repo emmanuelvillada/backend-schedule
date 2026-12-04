@@ -1,4 +1,7 @@
 {
   "extends": "./tsconfig.json",
+  // Solo src/: si entran archivos de la raíz (prisma.config.ts, scripts/,
+  // generated/) el build sale en dist/src/main.js y `node dist/main` falla.
+  "include": ["src"],
   "exclude": ["node_modules", "test", "dist", "**/*spec.ts"]
 }
