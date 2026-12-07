@@ -12,6 +12,13 @@ export interface SendEmailOptions {
   html: string;
   text?: string;
 }
+export interface ReminderEmailData {
+  to: string;
+  name: string;
+  startTime: Date;
+  employeeName?: string;
+  businessName?: string;
+}
 
 // Escapa caracteres especiales de HTML para evitar HTML/Script injection
 // cuando interpolamos datos del usuario dentro de las plantillas.
@@ -24,14 +31,21 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#039;');
 }
 
+// Las fechas terminan en "a. m."/"p. m.": no agregar otro punto.
+const endSentence = (s: string) => (s.endsWith('.') ? s : `${s}.`);
+
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
   private readonly resend: Resend;
   private readonly mailFrom: string;
   private readonly frontendUrl: string;
+  // 'log' = no envía nada, solo imprime el correo en consola (desarrollo).
+  private readonly logOnly: boolean;
 
   constructor(private readonly configService: ConfigService) {
+    this.logOnly = this.configService.get<string>('MAIL_TRANSPORT') === 'log';
+
     const apiKey = this.configService.get<string>('RESEND_API_KEY');
 
     if (!apiKey) {
@@ -40,7 +54,7 @@ export class MailService {
 
     this.mailFrom =
       this.configService.get<string>('MAIL_FROM') ??
-      'Mi Aplicación <noreply@tudominio.com>';
+      'AgendaYa <noreply@agendayacol.com>';
 
     this.frontendUrl = this.configService.get<string>('FRONTEND_URL') ?? '';
 
@@ -54,6 +68,13 @@ export class MailService {
   }
 
   async sendEmail(options: SendEmailOptions) {
+    if (this.logOnly) {
+      this.logger.log(
+        `[MAIL_TRANSPORT=log] Para: ${options.to} | Asunto: ${options.subject}\n${options.text ?? options.html}`,
+      );
+      return { id: 'logged' };
+    }
+
     try {
       const { data, error } = await this.resend.emails.send({
         from: this.mailFrom,
@@ -146,11 +167,11 @@ export class MailService {
       subject: `Te sumaron como empleado de ${businessName}`,
       html: this.buildLayout(`
         <h2>Hola ${safeName}</h2>
-        <p>Te agregaron como empleado de <strong>${safeBusinessName}</strong> en Schedule.</p>
+        <p>Te agregaron como empleado de <strong>${safeBusinessName}</strong> en AgendaYa.</p>
         <p>Haz clic en el siguiente enlace para definir tu contraseña y acceder a tu cuenta:</p>
         <p><a href="${url}">Definir contraseña</a></p>
       `),
-      text: `Hola ${name}. Te agregaron como empleado de ${businessName} en Schedule. Define tu contraseña en el siguiente enlace: ${url}`,
+      text: `Hola ${name}. Te agregaron como empleado de ${businessName} en AgendaYa. Define tu contraseña en el siguiente enlace: ${url}`,
     });
   }
 
@@ -159,7 +180,7 @@ export class MailService {
 
     return this.sendEmail({
       to: email,
-      subject: 'Bienvenido',
+      subject: 'Bienvenido a AgendaYa',
       html: this.buildLayout(`
         <h2>Hola ${safeName}</h2>
         <p>Tu cuenta fue creada correctamente.</p>
@@ -169,12 +190,137 @@ export class MailService {
     });
   }
 
+  async sendAppointmentConfirmationEmail(
+    email: string,
+    clientName: string,
+    businessName: string,
+    startTime: Date,
+  ) {
+    const safeName = escapeHtml(clientName);
+    const safeBusiness = escapeHtml(businessName);
+    const dateLabel = this.formatDateEs(startTime);
+
+    return this.sendEmail({
+      to: email,
+      subject: `Cita confirmada en ${businessName}`,
+      html: this.buildLayout(`
+        <h2>Hola ${safeName}</h2>
+        <p>Tu cita en <strong>${safeBusiness}</strong> quedó agendada para el ${endSentence(dateLabel)}</p>
+        <p>Te avisaremos por acá si algo cambia.</p>
+      `),
+      text: `Hola ${clientName}. Tu cita en ${businessName} quedó agendada para el ${endSentence(dateLabel)}`,
+    });
+  }
+
+  async sendNewBookingOwnerEmail(
+    email: string,
+    ownerName: string,
+    businessName: string,
+    clientName: string,
+    startTime: Date,
+  ) {
+    const safeOwner = escapeHtml(ownerName);
+    const safeClient = escapeHtml(clientName);
+    const dateLabel = this.formatDateEs(startTime);
+
+    return this.sendEmail({
+      to: email,
+      subject: `Nueva cita en ${businessName}`,
+      html: this.buildLayout(`
+        <h2>Hola ${safeOwner}</h2>
+        <p><strong>${safeClient}</strong> reservó una cita en ${businessName} para el ${endSentence(dateLabel)}</p>
+      `),
+      text: `Hola ${ownerName}. ${clientName} reservó una cita en ${businessName} para el ${endSentence(dateLabel)}`,
+    });
+  }
+
+  async sendAppointmentStatusEmail(
+    email: string,
+    clientName: string,
+    businessName: string,
+    status: 'CONFIRMED' | 'CANCELLED' | 'COMPLETED',
+    startTime: Date,
+  ) {
+    const safeName = escapeHtml(clientName);
+    const safeBusiness = escapeHtml(businessName);
+    const dateLabel = this.formatDateEs(startTime);
+    const statusLabels: Record<typeof status, string> = {
+      CONFIRMED: 'confirmada',
+      CANCELLED: 'cancelada',
+      COMPLETED: 'completada',
+    };
+    const statusLabel = statusLabels[status];
+
+    return this.sendEmail({
+      to: email,
+      subject: `Tu cita en ${businessName} fue ${statusLabel}`,
+      html: this.buildLayout(`
+        <h2>Hola ${safeName}</h2>
+        <p>Tu cita en <strong>${safeBusiness}</strong> del ${dateLabel} fue <strong>${statusLabel}</strong>.</p>
+      `),
+      text: `Hola ${clientName}. Tu cita en ${businessName} del ${dateLabel} fue ${statusLabel}.`,
+    });
+  }
+
+  async sendReminder({
+    to,
+    name,
+    startTime,
+    employeeName,
+    businessName,
+  }: ReminderEmailData) {
+    // dateLabel ya incluye la hora en zona de Bogotá; no usar getHours()
+    // porque el servidor corre en UTC.
+    const dateLabel = this.formatDateEs(startTime);
+    const withWhom = employeeName ? ` con ${employeeName}` : '';
+    const where = businessName ? ` en ${businessName}` : '';
+    const withWhomHtml = employeeName
+      ? ` con <strong>${escapeHtml(employeeName)}</strong>`
+      : '';
+    const whereHtml = businessName
+      ? ` en <strong>${escapeHtml(businessName)}</strong>`
+      : '';
+
+    return this.sendEmail({
+      to,
+      subject: businessName
+        ? `Recordatorio: tu cita en ${businessName}`
+        : 'Recordatorio de cita',
+      html: this.buildLayout(`
+        <h2>Hola ${escapeHtml(name)}</h2>
+        <p>Te recordamos que tienes una cita${withWhomHtml}${whereHtml} el ${endSentence(dateLabel)}</p>
+        <p>Si no puedes asistir, cancélala desde la aplicación para liberar el horario.</p>
+      `),
+      text: `Hola ${name}. Te recordamos que tienes una cita${withWhom}${where} el ${endSentence(dateLabel)} Si no puedes asistir, cancélala desde la aplicación.`,
+    });
+  }
+
+  //utils
+
+  private formatDateEs(date: Date): string {
+    return new Intl.DateTimeFormat('es-CO', {
+      dateStyle: 'full',
+      timeStyle: 'short',
+      timeZone: 'America/Bogota',
+    }).format(date);
+  }
+
   // Punto único para envolver el contenido de cada correo.
   // Si luego quieres agregar header/footer/estilos comunes, solo tocas aquí.
+  // Marco común de todos los correos: logo de AgendaYa arriba y pie con el
+  // dominio. El logo se sirve desde el frontend (public/brand).
   private buildLayout(content: string): string {
+    const siteUrl = this.frontendUrl.split(',')[0]?.trim() ?? '';
+    const logo = siteUrl
+      ? `<a href="${siteUrl}"><img src="${siteUrl}/brand/agendaya-logo.png" alt="AgendaYa" width="160" height="39" style="display: block; border: 0;" /></a>`
+      : '<strong style="font-size: 20px; color: #0B1F4D;">AgendaYa</strong>';
     return `
-      <div style="font-family: sans-serif; line-height: 1.5; color: #222;">
+      <div style="font-family: sans-serif; line-height: 1.5; color: #222; max-width: 560px; margin: 0 auto;">
+        <div style="padding: 16px 0; border-bottom: 1px solid #e5e7eb; margin-bottom: 16px;">${logo}</div>
         ${content}
+        <p style="margin-top: 32px; padding-top: 16px; border-top: 1px solid #e5e7eb; font-size: 12px; color: #6b7280;">
+          AgendaYa · agendayacol.com
+        </p>
       </div>
     `;
   }

@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  # En master el CI lo ejecuta deploy.yml (workflow_call) antes de desplegar.
+  push:
+    branches: [develop]
+  pull_request:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Prisma solo necesita una URL válida para generar el cliente; los tests
+      # no se conectan a ninguna base de datos.
+      DATABASE_URL: postgresql://user:pass@localhost:5432/ci
+      DIRECT_URL: postgresql://user:pass@localhost:5432/ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Generar cliente de Prisma
+        run: npx prisma generate
+
+      - name: Validar schema de Prisma
+        run: npx prisma validate
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Tests unitarios
+        run: npm test -- --ci
+
+      - name: Tests e2e
+        run: npm run test:e2e -- --ci
+
+      - name: Build
+        run: npm run build

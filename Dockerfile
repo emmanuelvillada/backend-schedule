@@ -6,8 +6,10 @@ WORKDIR /app
 
 # bcrypt compila un addon nativo en el install; python3/make/g++ lo habilitan
 # si npm no encuentra un binario prebuilt para esta imagen.
+# openssl: Prisma lo usa para elegir su motor (sin él descarga uno que no
+# corre en Debian bookworm y la app falla al conectarse a la base).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 make g++ \
+    python3 make g++ openssl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json ./
@@ -25,6 +27,9 @@ RUN npm prune --omit=dev
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
+
+RUN apt-get update && apt-get install -y --no-install-recommends openssl \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist

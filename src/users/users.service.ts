@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   NotFoundException,
   UnauthorizedException,
@@ -14,7 +15,10 @@ const PROFILE_SELECT = {
   email: true,
   name: true,
   phone: true,
+  whatsappOptIn: true,
   role: true,
+  emailVerified: true,
+  isActive: true,
   createdAt: true,
 };
 
@@ -59,9 +63,30 @@ export class UsersService {
   }
 
   async updateProfile(id: string, dto: UpdateProfileDto) {
+    const data: UpdateProfileDto = { ...dto };
+    if (data.phone !== undefined) data.phone = data.phone.trim();
+
+    // WhatsApp necesita un teléfono: no se puede activar sin uno y, si el
+    // usuario borra su teléfono, se desactiva automáticamente.
+    if (data.whatsappOptIn || data.phone === '') {
+      const current = await this.prisma.user.findUnique({
+        where: { id },
+        select: { phone: true },
+      });
+      const phone = data.phone !== undefined ? data.phone : current?.phone;
+      if (!phone) {
+        if (data.whatsappOptIn) {
+          throw new BadRequestException(
+            'Agrega un teléfono para recibir notificaciones por WhatsApp',
+          );
+        }
+        data.whatsappOptIn = false;
+      }
+    }
+
     return this.prisma.user.update({
       where: { id },
-      data: dto,
+      data: { ...data, phone: data.phone === '' ? null : data.phone },
       select: PROFILE_SELECT,
     });
   }

@@ -5,6 +5,7 @@ import { PassportModule } from '@nestjs/passport';
 import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
 import { JwtStrategy } from './jwt.strategy';
+import { GoogleStrategy } from './google.strategy';
 import { StringValue } from 'ms';
 import { MailService } from 'src/mail/mail.service';
 
@@ -13,11 +14,14 @@ import { MailService } from 'src/mail/mail.service';
     PassportModule,
     JwtModule.register({
       secret: process.env.JWT_SECRET,
-      signOptions: { expiresIn: process.env.JWT_EXPIRES_IN as StringValue },
+      // Por defecto igual que la cookie (7 días); sin valor, firmar el JWT falla
+      signOptions: {
+        expiresIn: (process.env.JWT_EXPIRES_IN || '7d') as StringValue,
+      },
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy, MailService],
+  providers: [AuthService, JwtStrategy, GoogleStrategy, MailService],
   exports: [AuthService, JwtModule],
 })
 export class AuthModule {}

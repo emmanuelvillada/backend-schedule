@@ -11,12 +11,17 @@ import { AppointmentsModule } from './appointments/appointments.module';
 import { SchedulesModule } from './schedules/schedules.module';
 import { ReviewsModule } from './reviews/reviews.module';
 import { EmployeesModule } from './employees/employees.module';
-import { MailService } from './mail/mail.service';
+import { PaymentsModule } from './payments/payments.module';
+import { AdminModule } from './admin/admin.module';
 import { ConfigModule } from '@nestjs/config';
 import { MailModule } from './mail/mail.module';
 import Joi from 'joi';
-import { ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ScheduleModule } from '@nestjs/schedule';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
+import { RemembersModule } from './remembers/remembers.module';
+import { WhatsappModule } from './whatsapp/whatsapp.module';
+import { NotificationsModule } from './notifications/notifications.module';
 
 @Module({
   imports: [
@@ -29,16 +34,53 @@ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
     AppointmentsModule,
     ReviewsModule,
     EmployeesModule,
+    PaymentsModule,
+    AdminModule,
     MailModule,
     ConfigModule.forRoot({
       isGlobal: true,
       validationSchema: Joi.object({
+        JWT_SECRET: Joi.string().required(),
         RESEND_API_KEY: Joi.string().required(),
         MAIL_FROM: Joi.string().required(),
-        FRONTEND_URL: Joi.string().uri().required(),
+        FRONTEND_URL: Joi.string().required(),
+        // WhatsApp Cloud API (opcional: sin credenciales se usa solo email)
+        WHATSAPP_API_VERSION: Joi.string().default('v21.0'),
+        WHATSAPP_PHONE_NUMBER_ID: Joi.string().optional().allow(''),
+        WHATSAPP_TOKEN: Joi.string().optional().allow(''),
+        WHATSAPP_APP_SECRET: Joi.string().optional().allow(''),
+        WHATSAPP_VERIFY_TOKEN: Joi.string().optional().allow(''),
+        WHATSAPP_TEMPLATE_LANG: Joi.string().default('es'),
+        WHATSAPP_TEMPLATE_REMINDER: Joi.string().default(
+          'appointment_reminder',
+        ),
+        WHATSAPP_TEMPLATE_BOOKED: Joi.string().optional().allow(''),
+        WHATSAPP_TEMPLATE_STATUS: Joi.string().optional().allow(''),
+        WHATSAPP_DEFAULT_COUNTRY_CODE: Joi.string()
+          .pattern(/^\d{1,3}$/)
+          .default('57'),
+        REMINDER_HOURS_BEFORE: Joi.number().positive().default(24),
+        CLIENT_CANCEL_MIN_HOURS: Joi.number().min(0).default(0),
+        // 'log' imprime los correos en consola en vez de enviarlos
+        MAIL_TRANSPORT: Joi.string().valid('resend', 'log').default('resend'),
+        // Cookie de sesión: 'none' solo si front y back están en sitios
+        // distintos (requiere HTTPS). Ver docs/despliegue.md.
+        COOKIE_SAMESITE: Joi.string()
+          .valid('lax', 'strict', 'none')
+          .default('lax'),
+        COOKIE_DOMAIN: Joi.string().optional().allow(''),
+        // Proxies delante de la app: 1 = Cloud Run; 2 = Vercel → Cloud Run
+        TRUST_PROXY_HOPS: Joi.number().integer().min(0).default(1),
       }),
+      validationOptions: { allowUnknown: true },
     }),
-    ThrottlerModule.forRoot([{ ttl: 60000, limit: 10 }]),
+    // Límite general por IP; las rutas sensibles (login, registro, reservas…)
+    // lo endurecen con @Throttle y los webhooks lo saltan con @SkipThrottle.
+    ThrottlerModule.forRoot([{ ttl: 60000, limit: 120 }]),
+    ScheduleModule.forRoot(),
+    RemembersModule,
+    NotificationsModule,
+    WhatsappModule,
   ],
   controllers: [AppController],
   providers: [
@@ -47,10 +89,14 @@ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
       useClass: JwtAuthGuard, // Guard global
     },
     {
+      // Sin este guard los decoradores @Throttle no tienen ningún efecto.
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
+    {
       provide: APP_FILTER,
       useClass: AllExceptionsFilter, // Filtro global de excepciones
     },
-    MailService,
   ],
 })
 export class AppModule {}

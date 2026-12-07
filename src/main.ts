@@ -1,48 +1,21 @@
-import { NestFactory } from '@nestjs/core';
-import { AppModule } from './app.module';
-import { ValidationPipe } from '@nestjs/common';
 import 'dotenv/config';
+import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
-import { ConfigService } from '@nestjs/config';
-
-import cookieParser from 'cookie-parser';
+import { AppModule } from './app.module';
+import { configureApp } from './app.setup';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
-
-  app.use(cookieParser());
-
-  const configService = app.get(ConfigService);
-  const allowedOrigins = configService
-    .get<string>('FRONTEND_URL', 'http://localhost:5173')
-    .split(',')
-    .map((url) => url.trim());
-
-  app.enableCors({
-    origin: (origin: string, callback) => {
-      // permite requests sin origin (Postman, curl, apps móviles)
-      if (!origin || allowedOrigins.includes(origin)) {
-        callback(null, true);
-      } else {
-        callback(new Error('No permitido por CORS'));
-      }
-    },
-    credentials: true,
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    // El webhook de WhatsApp necesita el body crudo para validar la firma.
+    rawBody: true,
   });
-  app.setGlobalPrefix('api');
 
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      transform: true,
-      forbidNonWhitelisted: true,
-    }),
-  );
+  configureApp(app);
 
   //swagger
-
   const config = new DocumentBuilder()
-    .setTitle('API Schedule')
+    .setTitle('API AgendaYa')
     .setVersion('1.0')
     .addBearerAuth()
     .build();
@@ -52,4 +25,4 @@ async function bootstrap() {
   app.enableShutdownHooks();
   await app.listen(process.env.PORT ?? 3000);
 }
-bootstrap();
+void bootstrap();
