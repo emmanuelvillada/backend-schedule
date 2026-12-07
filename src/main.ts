@@ -15,7 +15,7 @@ async function bootstrap() {
 
   //swagger
   const config = new DocumentBuilder()
-    .setTitle('API Schedule')
+    .setTitle('API AgendaYa')
     .setVersion('1.0')
     .addBearerAuth()
     .build();

@@ -63,7 +63,7 @@ export DATABASE_URL="$DB_URL" DIRECT_URL="$DB_URL"
 export NODE_ENV=development PORT=3000
 export FRONTEND_URL="http://localhost:3001"
 export JWT_SECRET="${DEV_JWT_SECRET:-dev-local-secret}"
-export MAIL_TRANSPORT=log RESEND_API_KEY="re_dev_dummy" MAIL_FROM="Schedule <dev@localhost>"
+export MAIL_TRANSPORT=log RESEND_API_KEY="re_dev_dummy" MAIL_FROM="AgendaYa <dev@localhost>"
 export WHATSAPP_TOKEN="" WHATSAPP_PHONE_NUMBER_ID=""   # nunca mandar WhatsApp reales
 export NEXT_PUBLIC_API_URL="http://localhost:3000"
 

@@ -4,7 +4,7 @@ const defaults: Record<string, string> = {
   NODE_ENV: 'test',
   JWT_SECRET: 'e2e-secret',
   RESEND_API_KEY: 're_test_dummy',
-  MAIL_FROM: 'Schedule <test@example.com>',
+  MAIL_FROM: 'AgendaYa <test@example.com>',
   FRONTEND_URL: 'http://localhost:3001',
   DATABASE_URL: 'postgresql://user:pass@localhost:5432/test',
   WHATSAPP_VERIFY_TOKEN: 'e2e-verify',

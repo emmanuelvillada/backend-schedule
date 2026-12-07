@@ -1,4 +1,4 @@
-# Schedule — backend
+# AgendaYa — backend (agendayacol.com)
 
 API REST (NestJS + Prisma + PostgreSQL) para agendar citas en negocios: barberías, spas, talleres,
 salones de belleza. Frontend: [schedule-platform-frontend](https://github.com/emmanuelvillada/schedule-platform-frontend).

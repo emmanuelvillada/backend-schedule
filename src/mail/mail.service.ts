@@ -54,7 +54,7 @@ export class MailService {
 
     this.mailFrom =
       this.configService.get<string>('MAIL_FROM') ??
-      'Mi Aplicación <noreply@tudominio.com>';
+      'AgendaYa <noreply@agendayacol.com>';
 
     this.frontendUrl = this.configService.get<string>('FRONTEND_URL') ?? '';
 
@@ -167,11 +167,11 @@ export class MailService {
       subject: `Te sumaron como empleado de ${businessName}`,
       html: this.buildLayout(`
         <h2>Hola ${safeName}</h2>
-        <p>Te agregaron como empleado de <strong>${safeBusinessName}</strong> en Schedule.</p>
+        <p>Te agregaron como empleado de <strong>${safeBusinessName}</strong> en AgendaYa.</p>
         <p>Haz clic en el siguiente enlace para definir tu contraseña y acceder a tu cuenta:</p>
         <p><a href="${url}">Definir contraseña</a></p>
       `),
-      text: `Hola ${name}. Te agregaron como empleado de ${businessName} en Schedule. Define tu contraseña en el siguiente enlace: ${url}`,
+      text: `Hola ${name}. Te agregaron como empleado de ${businessName} en AgendaYa. Define tu contraseña en el siguiente enlace: ${url}`,
     });
   }
 
@@ -180,7 +180,7 @@ export class MailService {
 
     return this.sendEmail({
       to: email,
-      subject: 'Bienvenido',
+      subject: 'Bienvenido a AgendaYa',
       html: this.buildLayout(`
         <h2>Hola ${safeName}</h2>
         <p>Tu cuenta fue creada correctamente.</p>
@@ -307,10 +307,20 @@ export class MailService {
 
   // Punto único para envolver el contenido de cada correo.
   // Si luego quieres agregar header/footer/estilos comunes, solo tocas aquí.
+  // Marco común de todos los correos: logo de AgendaYa arriba y pie con el
+  // dominio. El logo se sirve desde el frontend (public/brand).
   private buildLayout(content: string): string {
+    const siteUrl = this.frontendUrl.split(',')[0]?.trim() ?? '';
+    const logo = siteUrl
+      ? `<a href="${siteUrl}"><img src="${siteUrl}/brand/agendaya-logo.png" alt="AgendaYa" width="160" height="39" style="display: block; border: 0;" /></a>`
+      : '<strong style="font-size: 20px; color: #0B1F4D;">AgendaYa</strong>';
     return `
-      <div style="font-family: sans-serif; line-height: 1.5; color: #222;">
+      <div style="font-family: sans-serif; line-height: 1.5; color: #222; max-width: 560px; margin: 0 auto;">
+        <div style="padding: 16px 0; border-bottom: 1px solid #e5e7eb; margin-bottom: 16px;">${logo}</div>
         ${content}
+        <p style="margin-top: 32px; padding-top: 16px; border-top: 1px solid #e5e7eb; font-size: 12px; color: #6b7280;">
+          AgendaYa · agendayacol.com
+        </p>
       </div>
     `;
   }
