@@ -36,7 +36,8 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/src/prisma ./src/prisma
 COPY package.json ./
 
-# Cloud Run inyecta PORT (por defecto 8080) y espera que el proceso escuche ahí.
+# La plataforma (Railway) inyecta PORT; en producción se fija PORT=8080
+# y el dominio apunta a ese puerto (docs/despliegue.md).
 EXPOSE 8080
 
 USER node

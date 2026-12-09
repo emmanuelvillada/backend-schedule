@@ -1,11 +1,11 @@
 name: CI
 
 on:
-  # En master el CI lo ejecuta deploy.yml (workflow_call) antes de desplegar.
+  # En master este CI es el que espera Railway ("Wait for CI") antes de
+  # desplegar: si falla, Railway no despliega ese commit.
   push:
-    branches: [develop]
+    branches: [develop, master]
   pull_request:
-  workflow_call:
 
 concurrency:
   group: ci-${{ github.ref }}
