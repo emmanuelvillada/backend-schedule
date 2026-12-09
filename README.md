@@ -43,5 +43,5 @@ npm run lint
 
 ## Despliegue
 
-Push a `master` → GitHub Actions corre CI, construye la imagen, aplica migraciones y despliega en
-Cloud Run. Configuración inicial paso a paso: [docs/despliegue.md](docs/despliegue.md).
+Push a `master` → GitHub Actions corre el CI y, cuando pasa, Railway (repo conectado con *Wait for
+CI*) construye la imagen, aplica migraciones y despliega. Configuración inicial paso a paso: [docs/despliegue.md](docs/despliegue.md).
