@@ -51,9 +51,10 @@ export class AppointmentsController {
     return this.appointmentsService.getStats(businessId, user, query);
   }
 
+  // Un dueño también reserva en otros negocios: ve sus propias citas aquí.
   @Get('client/:clientId')
   @UseGuards(RolesGuard)
-  @Roles('CLIENT', 'ADMIN')
+  @Roles('CLIENT', 'BUSINESS_OWNER', 'ADMIN')
   findAllByClient(
     @Param('clientId') clientId: string,
     @GetUser() user: AuthUser,

@@ -159,3 +159,94 @@ describe('AppointmentsService.create', () => {
     expect(prisma.appointment.create).not.toHaveBeenCalled();
   });
 });
+
+// Un dueño también reserva en otros negocios: debe poder ver y cancelar sus
+// propias citas como cliente, con las mismas reglas que un cliente.
+describe('AppointmentsService: dueño actuando como cliente', () => {
+  const owner = { id: 'o1', role: 'BUSINESS_OWNER' } as AuthUser;
+  const now = new Date('2026-11-30T12:00:00Z');
+  // Cita propia del dueño o1 en un negocio ajeno, dentro de 2 h.
+  const ownAppointmentElsewhere = {
+    id: 'a1',
+    status: 'CONFIRMED',
+    clientId: 'o1',
+    businessId: 'b2',
+    startTime: new Date(now.getTime() + 2 * 3_600_000),
+    business: { ownerId: 'otro-dueño' },
+  };
+
+  let prisma: {
+    appointment: { findUnique: jest.Mock };
+    business: { findUnique: jest.Mock };
+  };
+  let service: AppointmentsService;
+  let applyTransition: jest.SpyInstance;
+
+  beforeEach(() => {
+    jest.useFakeTimers().setSystemTime(now);
+    prisma = {
+      appointment: { findUnique: jest.fn() },
+      business: { findUnique: jest.fn() },
+    };
+    service = new AppointmentsService(
+      prisma as unknown as PrismaService,
+      {} as unknown as SchedulesService,
+      {} as unknown as NotificationsService,
+      // Los clientes deben cancelar con al menos 24 h de anticipación.
+      {
+        get: (key: string) =>
+          key === 'CLIENT_CANCEL_MIN_HOURS' ? '24' : undefined,
+      } as unknown as ConfigService,
+    );
+    applyTransition = jest
+      .spyOn(
+        service as unknown as { applyTransition: () => Promise<unknown> },
+        'applyTransition',
+      )
+      .mockResolvedValue({ id: 'a1', status: 'CANCELLED' });
+  });
+
+  afterEach(() => jest.useRealTimers());
+
+  it('puede ver su propia cita en otro negocio', async () => {
+    prisma.appointment.findUnique.mockResolvedValue(ownAppointmentElsewhere);
+    await expect(service.findOne('a1', owner)).resolves.toBe(
+      ownAppointmentElsewhere,
+    );
+    // No hace falta comprobar permisos sobre el negocio ajeno.
+    expect(prisma.business.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('no puede ver la cita de otra persona en un negocio ajeno', async () => {
+    prisma.appointment.findUnique.mockResolvedValue({
+      ...ownAppointmentElsewhere,
+      clientId: 'c9',
+    });
+    prisma.business.findUnique.mockResolvedValue({ ownerId: 'otro-dueño' });
+    await expect(service.findOne('a1', owner)).rejects.toThrow(
+      ForbiddenException,
+    );
+  });
+
+  it('al cancelar su cita en otro negocio respeta la anticipación mínima de cliente', async () => {
+    prisma.appointment.findUnique.mockResolvedValue(ownAppointmentElsewhere);
+    await expect(service.cancel('a1', owner)).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(applyTransition).not.toHaveBeenCalled();
+  });
+
+  it('en su propio negocio cancela sin la restricción de cliente', async () => {
+    prisma.appointment.findUnique.mockResolvedValue({
+      ...ownAppointmentElsewhere,
+      clientId: 'c9',
+      businessId: 'b1',
+      business: { ownerId: 'o1' },
+    });
+    prisma.business.findUnique.mockResolvedValue({ ownerId: 'o1' });
+    await expect(service.cancel('a1', owner)).resolves.toEqual({
+      id: 'a1',
+      status: 'CANCELLED',
+    });
+  });
+});

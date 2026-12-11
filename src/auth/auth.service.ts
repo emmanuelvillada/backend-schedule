@@ -1,15 +1,19 @@
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   UnauthorizedException,
   Logger,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { randomBytes, createHash } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { RegisterDto } from './dto/register.dto';
+import { BusinessInfoDto } from './dto/business-info.dto';
 import { LoginDto } from './dto/login.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { MailService } from 'src/mail/mail.service';
@@ -50,14 +54,7 @@ export class AuthService {
 
       if (dto.role === 'BUSINESS_OWNER' && dto.business) {
         await tx.business.create({
-          data: {
-            name: dto.business.name,
-            description: dto.business.description,
-            category: dto.business.category,
-            latitude: dto.business.latitude,
-            longitude: dto.business.longitude,
-            ownerId: newUser.id,
-          },
+          data: this.businessData(dto.business, newUser.id),
         });
       }
 
@@ -73,6 +70,65 @@ export class AuthService {
     });
 
     return this.signToken(user.id, user.email, user.role);
+  }
+
+  /**
+   * Convierte una cuenta CLIENT en BUSINESS_OWNER creando su negocio, en una
+   * sola transacción. Devuelve un token nuevo porque el rol viaja dentro del
+   * JWT: sin renovarlo, la sesión seguiría siendo de cliente.
+   *
+   * Solo aplica a clientes: un dueño ya tiene negocio (uno por cuenta), un
+   * empleado pertenece a otro negocio y el admin no administra negocios propios.
+   */
+  async becomeBusinessOwner(userId: string, dto: BusinessInfoDto) {
+    const user = await this.prisma.$transaction(async (tx) => {
+      const current = await tx.user.findUnique({
+        where: { id: userId },
+        include: { ownedBusiness: { select: { id: true } } },
+      });
+      if (!current) {
+        throw new NotFoundException('Usuario no encontrado');
+      }
+      if (current.role === 'BUSINESS_OWNER' || current.ownedBusiness) {
+        throw new ConflictException('Ya tienes un negocio registrado');
+      }
+      if (current.role !== 'CLIENT') {
+        throw new ForbiddenException(
+          'Solo una cuenta de cliente puede registrar un negocio',
+        );
+      }
+
+      try {
+        await tx.business.create({ data: this.businessData(dto, userId) });
+      } catch (error) {
+        // ownerId es único: dos peticiones simultáneas no crean dos negocios.
+        if (
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002'
+        ) {
+          throw new ConflictException('Ya tienes un negocio registrado');
+        }
+        throw error;
+      }
+
+      return tx.user.update({
+        where: { id: userId },
+        data: { role: 'BUSINESS_OWNER' },
+      });
+    });
+
+    return this.signToken(user.id, user.email, user.role);
+  }
+
+  private businessData(business: BusinessInfoDto, ownerId: string) {
+    return {
+      name: business.name,
+      description: business.description,
+      category: business.category,
+      latitude: business.latitude,
+      longitude: business.longitude,
+      ownerId,
+    };
   }
 
   private async sendVerificationEmail(user: { id: string; email: string }) {

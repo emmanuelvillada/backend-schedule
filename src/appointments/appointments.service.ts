@@ -519,7 +519,7 @@ export class AppointmentsService {
 
     const error =
       transitionError(appointment, 'CANCELLED') ??
-      (user.role === 'CLIENT'
+      (this.isActingAsClient(appointment, user)
         ? clientCancelError(appointment.startTime, this.clientCancelMinHours)
         : null);
     if (error) throw new BadRequestException(error);
@@ -562,14 +562,31 @@ export class AppointmentsService {
   ) {
     if (user.role === 'ADMIN') return;
 
+    // Cualquiera ve sus propias citas como cliente (un dueño también reserva
+    // en otros negocios).
+    if (appointment.clientId === user.id) return;
+
     if (user.role === 'CLIENT') {
-      if (appointment.clientId !== user.id) {
-        throw new ForbiddenException('No tienes permiso sobre esta cita');
-      }
-      return;
+      throw new ForbiddenException('No tienes permiso sobre esta cita');
     }
 
     await this.ensureBusinessAccess(appointment.businessId, user);
+  }
+
+  // ¿Esta persona actúa como el cliente de la cita (y no como el negocio)?
+  // Decide si aplica la anticipación mínima para cancelar: un dueño que
+  // cancela una cita suya en otro negocio cumple las mismas reglas que un
+  // cliente, pero no cuando cancela en su propio negocio.
+  private isActingAsClient(
+    appointment: { clientId: string; business: { ownerId: string } },
+    user: AuthUser,
+  ): boolean {
+    if (user.role === 'CLIENT') return true;
+    return (
+      user.role === 'BUSINESS_OWNER' &&
+      appointment.clientId === user.id &&
+      appointment.business.ownerId !== user.id
+    );
   }
 
   // NotificationsService nunca lanza en estos métodos: si un canal falla,
