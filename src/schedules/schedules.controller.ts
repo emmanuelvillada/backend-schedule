@@ -12,6 +12,7 @@ import { SchedulesService } from './schedules.service';
 import { CreateScheduleDto } from './dto/create-schedule.dto';
 import { CreateEmployeeScheduleDto } from './dto/create-employee-schedule.dto';
 import { CreateBusinessClosureDto } from './dto/create-business-closure.dto';
+import { GetAvailabilityCalendarQueryDto } from './dto/get-availability-calendar-query.dto';
 import { GetAvailabilityQueryDto } from './dto/get-availability-query.dto';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
 import { Roles } from 'src/auth/decorators/roles.decorator';
@@ -100,6 +101,23 @@ export class SchedulesController {
   }
 
   // ─── Availability ─────────────────────────────────────────────────
+
+  // Turnos libres de cada día de un rango, para pintar el calendario de
+  // reservas sin pedir día por día.
+  @Public()
+  @Get('availability/:businessId/calendar')
+  getAvailabilityCalendar(
+    @Param('businessId') businessId: string,
+    @Query() query: GetAvailabilityCalendarQueryDto,
+  ) {
+    return this.schedulesService.getAvailabilityCalendar(
+      businessId,
+      query.from,
+      query.days,
+      query.employeeId,
+      query.durationMin,
+    );
+  }
 
   @Public()
   @Get('availability/:businessId')

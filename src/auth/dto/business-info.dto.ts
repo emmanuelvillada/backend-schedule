@@ -5,13 +5,14 @@ import {
   IsOptional,
   IsString,
   Max,
+  MaxLength,
   Min,
 } from 'class-validator';
 import { BusinessCategory } from '@prisma/client';
 
 // Datos mínimos para crear un negocio: los usa el registro de un dueño y el
 // paso de cliente a dueño (POST /auth/become-business-owner). El resto del
-// perfil (dirección, teléfono, fotos, horario) se completa después.
+// perfil (teléfono, fotos, horario) se completa después.
 export class BusinessInfoDto {
   @IsString()
   @IsNotEmpty()
@@ -22,6 +23,12 @@ export class BusinessInfoDto {
 
   @IsEnum(BusinessCategory)
   category: BusinessCategory;
+
+  // Se rellena sola con la dirección del pin del mapa (editable).
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  address?: string;
 
   @IsOptional()
   @IsNumber()

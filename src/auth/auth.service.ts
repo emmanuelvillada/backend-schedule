@@ -125,6 +125,7 @@ export class AuthService {
       name: business.name,
       description: business.description,
       category: business.category,
+      address: business.address,
       latitude: business.latitude,
       longitude: business.longitude,
       ownerId,

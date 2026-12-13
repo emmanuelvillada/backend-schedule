@@ -24,6 +24,7 @@ describe('AuthService', () => {
     name: 'Barbería Nueva',
     description: 'Cortes y barba',
     category: 'BARBERIA',
+    address: 'Calle 10 #43-20, El Poblado, Medellín',
     latitude: 6.2,
     longitude: -75.5,
   };

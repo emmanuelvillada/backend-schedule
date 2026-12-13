@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
@@ -11,6 +12,7 @@ import { CreateEmployeeScheduleDto } from './dto/create-employee-schedule.dto';
 import { CreateBusinessClosureDto } from './dto/create-business-closure.dto';
 import { AuthUser } from 'src/auth/types/auth-user.type';
 import {
+  addDays,
   dayOfWeekOf,
   getZonedParts,
   timeToMinutes,
@@ -66,6 +68,14 @@ export class SchedulesService {
     user: AuthUser,
   ) {
     await this.ensureBusinessOwnership(businessId, user);
+    // Solo hoy o fechas futuras (en la hora de Bogotá): bloquear un día que
+    // ya pasó no tiene efecto. Las fechas YYYY-MM-DD se comparan como texto.
+    const today = getZonedParts(new Date()).date;
+    if (dto.date < today) {
+      throw new BadRequestException(
+        'Solo puedes bloquear hoy o una fecha futura',
+      );
+    }
     try {
       return await this.prisma.businessClosure.create({
         data: { businessId, date: dto.date, reason: dto.reason },
@@ -191,6 +201,120 @@ export class SchedulesService {
     );
 
     return Array.from(new Set(perEmployee.flat())).sort();
+  }
+
+  /**
+   * Turnos libres de cada día entre `from` y `from + days - 1`, con la misma
+   * regla que getAvailableSlots, pero trayendo horarios, cierres y citas del
+   * rango completo en pocas consultas (en vez de varias por día). Los días
+   * pasados se omiten; un día sin turnos aparece con una lista vacía.
+   */
+  async getAvailabilityCalendar(
+    businessId: string,
+    from: string,
+    days: number = 31,
+    employeeId?: string,
+    durationMin: number = DEFAULT_SLOT_DURATION_MIN,
+  ): Promise<Record<string, string[]>> {
+    const today = getZonedParts(new Date()).date;
+    const first = from < today ? today : from;
+    const last = addDays(from, days - 1);
+    const result: Record<string, string[]> = {};
+    if (first > last) return result;
+
+    const dates: string[] = [];
+    for (let d = first; d <= last; d = addDays(d, 1)) dates.push(d);
+    const rangeStart = zonedDayRange(first).start;
+    const rangeEnd = zonedDayRange(last).end;
+
+    const [closures, businessSchedules, employees] = await Promise.all([
+      this.prisma.businessClosure.findMany({
+        where: { businessId, date: { gte: first, lte: last } },
+        select: { date: true },
+      }),
+      this.prisma.schedule.findMany({ where: { businessId } }),
+      employeeId
+        ? Promise.resolve([{ id: employeeId }])
+        : this.prisma.employee.findMany({
+            where: { businessId },
+            select: { id: true },
+          }),
+    ]);
+    const employeeIds = employees.map((e) => e.id);
+
+    const [employeeSchedules, appointments] = await Promise.all([
+      employeeIds.length > 0
+        ? this.prisma.employeeSchedule.findMany({
+            where: { employeeId: { in: employeeIds } },
+          })
+        : Promise.resolve([]),
+      this.prisma.appointment.findMany({
+        where: {
+          // Igual que por día: con trabajadores cuentan las citas de cada
+          // uno; sin trabajadores, todas las del negocio.
+          ...(employeeIds.length > 0
+            ? { employeeId: { in: employeeIds } }
+            : { businessId }),
+          status: { in: ['PENDING', 'CONFIRMED'] as AppointmentStatus[] },
+          startTime: { lt: rangeEnd },
+          endTime: { gt: rangeStart },
+        },
+        select: { startTime: true, endTime: true, employeeId: true },
+      }),
+    ]);
+
+    const closed = new Set(closures.map((c) => c.date));
+    const businessHours = (dayOfWeek: number) => {
+      const s = businessSchedules.find((x) => x.dayOfWeek === dayOfWeek);
+      return s ? { openTime: s.openTime, closeTime: s.closeTime } : null;
+    };
+    // Mismo criterio que getOpenHours: horario propio o, si no, el del negocio.
+    const employeeHours = (id: string, dayOfWeek: number) => {
+      const s = employeeSchedules.find(
+        (x) => x.employeeId === id && x.dayOfWeek === dayOfWeek,
+      );
+      return s
+        ? { openTime: s.startTime, closeTime: s.endTime }
+        : businessHours(dayOfWeek);
+    };
+    const now = new Date();
+
+    for (const date of dates) {
+      if (closed.has(date)) {
+        result[date] = [];
+        continue;
+      }
+      const ctx: DayContext = {
+        businessId,
+        date,
+        dayOfWeek: dayOfWeekOf(date),
+        range: zonedDayRange(date),
+        durationMin,
+        now,
+      };
+      const inDay = appointments.filter(
+        (a) => a.startTime < ctx.range.end && a.endTime > ctx.range.start,
+      );
+
+      if (employeeIds.length === 0) {
+        const hours = businessHours(ctx.dayOfWeek);
+        result[date] = hours ? this.filterAvailable(ctx, hours, inDay) : [];
+        continue;
+      }
+
+      const slots = new Set<string>();
+      for (const id of employeeIds) {
+        const hours = employeeHours(id, ctx.dayOfWeek);
+        if (!hours) continue;
+        const own = inDay.filter((a) => a.employeeId === id);
+        for (const slot of this.filterAvailable(ctx, hours, own)) {
+          slots.add(slot);
+        }
+      }
+      result[date] = Array.from(slots).sort();
+    }
+
+    return result;
   }
 
   // Único lugar donde se resuelve qué horario aplica un día dado: el propio
