@@ -57,6 +57,24 @@ describe('App (e2e)', () => {
       .expect(400);
   });
 
+  it.each(['ADMIN', 'EMPLOYEE'])(
+    'no permite registrarse con el rol %s',
+    async (role) => {
+      const res = await http()
+        .post('/api/auth/register')
+        .send({ email: 'x@test.com', password: 'secreto123', name: 'X', role })
+        .expect(400);
+      expect(JSON.stringify(res.body)).toContain('CLIENT o BUSINESS_OWNER');
+    },
+  );
+
+  it('pasar a dueño de negocio exige sesión', async () => {
+    await http()
+      .post('/api/auth/become-business-owner')
+      .send({ name: 'Mi negocio', description: 'Desc', category: 'SPA' })
+      .expect(401);
+  });
+
   it('rechaza campos no permitidos (forbidNonWhitelisted)', async () => {
     await http()
       .post('/api/auth/forgot-password')

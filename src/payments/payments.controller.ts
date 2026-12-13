@@ -21,7 +21,7 @@ export class PaymentsController {
 
   @Post(':appointmentId/preference')
   @UseGuards(RolesGuard)
-  @Roles('CLIENT', 'ADMIN')
+  @Roles('CLIENT', 'BUSINESS_OWNER', 'ADMIN')
   createPreference(
     @Param('appointmentId') appointmentId: string,
     @GetUser() user: AuthUser,

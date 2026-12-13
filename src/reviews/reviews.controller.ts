@@ -24,7 +24,7 @@ export class ReviewsController {
   @Throttle({ default: { limit: 5, ttl: 60000 } }) // 5 reseñas por minuto
   @Post()
   @UseGuards(RolesGuard)
-  @Roles('CLIENT')
+  @Roles('CLIENT', 'BUSINESS_OWNER')
   create(@Body() dto: CreateReviewDto, @GetUser() user: AuthUser) {
     return this.reviewsService.create(dto, user);
   }

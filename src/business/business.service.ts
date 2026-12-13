@@ -14,8 +14,8 @@ import { SupabaseStorageService } from 'src/storage/supabase-storage.service';
 
 const IMAGES_ORDER = { images: { orderBy: { position: 'asc' as const } } };
 
-const NEARBY_LIMIT = 6;
-const TOP_RATED_LIMIT = 6;
+const NEARBY_LIMIT = 10;
+const TOP_RATED_LIMIT = 10;
 const EARTH_RADIUS_KM = 6371;
 
 @Injectable()
@@ -45,6 +45,7 @@ export class BusinessService {
     try {
       return await this.prisma.business.create({
         data: { ...createBusinessDto, ownerId },
+        include: IMAGES_ORDER,
       });
     } catch (error) {
       if (
@@ -86,6 +87,8 @@ export class BusinessService {
     return await this.prisma.business.update({
       where: { id },
       data: updateBusinessDto,
+      // El frontend espera el negocio completo, con sus fotos.
+      include: IMAGES_ORDER,
     });
   }
 

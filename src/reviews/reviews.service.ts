@@ -17,6 +17,7 @@ export class ReviewsService {
   async create(dto: CreateReviewDto, user: AuthUser) {
     const appointment = await this.prisma.appointment.findUnique({
       where: { id: dto.appointmentId },
+      include: { business: { select: { ownerId: true } } },
     });
 
     if (!appointment) {
@@ -26,6 +27,10 @@ export class ReviewsService {
       throw new ForbiddenException(
         'No puedes calificar una cita que no es tuya',
       );
+    }
+    // Un dueño puede calificar otros negocios donde reservó, nunca el suyo.
+    if (appointment.business.ownerId === user.id) {
+      throw new ForbiddenException('No puedes calificar tu propio negocio');
     }
     if (appointment.status !== 'COMPLETED') {
       throw new BadRequestException('Solo puedes calificar citas completadas');

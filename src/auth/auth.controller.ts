@@ -19,6 +19,7 @@ import { Throttle } from '@nestjs/throttler';
 import { GoogleProfile } from './google.strategy';
 import { VerifyEmailDto } from './dto/verify-email.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
+import { BusinessInfoDto } from './dto/business-info.dto';
 
 interface AuthRequest extends Request {
   user: {
@@ -58,6 +59,24 @@ export class AuthController {
     const { access_token } = await this.authService.login(dto);
     this.setTokenCookie(res, access_token);
     return { message: 'Login exitoso' };
+  }
+
+  // Un cliente registra su negocio y pasa a ser dueño. Renueva la cookie
+  // porque el rol va dentro del JWT.
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  @UseGuards(JwtAuthGuard)
+  @Post('become-business-owner')
+  async becomeBusinessOwner(
+    @Req() req: AuthRequest,
+    @Body() dto: BusinessInfoDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { access_token } = await this.authService.becomeBusinessOwner(
+      req.user.id,
+      dto,
+    );
+    this.setTokenCookie(res, access_token);
+    return { message: 'Negocio registrado' };
   }
 
   @Public()
