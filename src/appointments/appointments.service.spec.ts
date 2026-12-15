@@ -20,12 +20,28 @@ describe('AppointmentsService.create', () => {
     user: { findUnique: jest.Mock };
     service: { findMany: jest.Mock };
     employee: { count: jest.Mock };
-    appointment: { findFirst: jest.Mock; create: jest.Mock };
+    appointment: { findFirst: jest.Mock; create: jest.Mock; count: jest.Mock };
     $executeRaw: jest.Mock;
     $transaction: jest.Mock;
   };
   let schedules: Record<string, jest.Mock>;
   let service: AppointmentsService;
+  let config: Record<string, string | undefined>;
+
+  function buildService() {
+    service = new AppointmentsService(
+      prisma as unknown as PrismaService,
+      schedules as unknown as SchedulesService,
+      {
+        notifyAppointmentBooked: jest.fn().mockResolvedValue(undefined),
+      } as unknown as NotificationsService,
+      { get: (key: string) => config[key] } as unknown as ConfigService,
+    );
+    // notifyBooked necesita client/business del include; no aplica aquí
+    jest
+      .spyOn(service as unknown as { notifyBooked: () => void }, 'notifyBooked')
+      .mockResolvedValue(undefined as never);
+  }
 
   beforeEach(() => {
     jest.useFakeTimers().setSystemTime(new Date('2026-11-30T12:00:00Z'));
@@ -35,7 +51,11 @@ describe('AppointmentsService.create', () => {
           .fn()
           .mockResolvedValue({ isActive: true, ownerId: 'o1' }),
       },
-      user: { findUnique: jest.fn().mockResolvedValue({ isActive: true }) },
+      user: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ isActive: true, emailVerified: true }),
+      },
       service: {
         findMany: jest
           .fn()
@@ -49,6 +69,7 @@ describe('AppointmentsService.create', () => {
           .mockImplementation(({ data }) =>
             Promise.resolve({ id: 'a1', ...data }),
           ),
+        count: jest.fn().mockResolvedValue(0),
       },
       $executeRaw: jest.fn().mockResolvedValue(1),
       $transaction: jest.fn(),
@@ -65,18 +86,8 @@ describe('AppointmentsService.create', () => {
       isWithinHours: jest.fn().mockReturnValue(true),
       findAvailableEmployee: jest.fn(),
     };
-    service = new AppointmentsService(
-      prisma as unknown as PrismaService,
-      schedules as unknown as SchedulesService,
-      {
-        notifyAppointmentBooked: jest.fn().mockResolvedValue(undefined),
-      } as unknown as NotificationsService,
-      { get: () => undefined } as unknown as ConfigService,
-    );
-    // notifyBooked necesita client/business del include; no aplica aquí
-    jest
-      .spyOn(service as unknown as { notifyBooked: () => void }, 'notifyBooked')
-      .mockResolvedValue(undefined as never);
+    config = {};
+    buildService();
   });
 
   afterEach(() => jest.useRealTimers());
@@ -143,12 +154,113 @@ describe('AppointmentsService.create', () => {
     ).rejects.toThrow('El cliente no existe');
   });
 
-  it('toma el lock del negocio y crea la cita dentro de la transacción', async () => {
+  it('toma el lock del cliente y luego el del negocio, dentro de la transacción', async () => {
     await service.create(baseDto, client);
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-    expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
-    const [, lockKey] = prisma.$executeRaw.mock.calls[0];
-    expect(lockKey).toBe('appointments:b1');
+    const lockKeys = prisma.$executeRaw.mock.calls.map(
+      (call: unknown[]) => call[1] as string,
+    );
+    expect(lockKeys).toEqual(['appointments:client:c1', 'appointments:b1']);
+  });
+
+  describe('verificación de correo y límites de reservas', () => {
+    // count se llama en este orden: en el negocio, en total, creadas hoy.
+    function counts(inBusiness: number, total: number, today: number) {
+      prisma.appointment.count
+        .mockResolvedValueOnce(inBusiness)
+        .mockResolvedValueOnce(total)
+        .mockResolvedValueOnce(today);
+    }
+
+    it('exige el correo verificado para reservar', async () => {
+      prisma.user.findUnique.mockResolvedValue({ emailVerified: false });
+      await expect(service.create(baseDto, client)).rejects.toThrow(
+        'Verifica tu correo',
+      );
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('rechaza al llegar al tope de citas próximas en el negocio', async () => {
+      counts(2, 2, 2);
+      await expect(service.create(baseDto, client)).rejects.toThrow(
+        'Ya tienes 2 citas próximas en este negocio',
+      );
+      expect(prisma.appointment.create).not.toHaveBeenCalled();
+      // Solo cuenta citas activas y futuras del cliente en ese negocio.
+      expect(prisma.appointment.count).toHaveBeenCalledWith({
+        where: {
+          clientId: 'c1',
+          status: { in: ['PENDING', 'CONFIRMED'] },
+          startTime: { gt: new Date('2026-11-30T12:00:00Z') },
+          businessId: 'b1',
+        },
+      });
+    });
+
+    it('rechaza al llegar al tope total de citas próximas', async () => {
+      counts(0, 6, 6);
+      await expect(service.create(baseDto, client)).rejects.toThrow(
+        'Ya tienes 6 citas próximas en total',
+      );
+    });
+
+    it('rechaza al llegar al máximo de reservas del día (hora de Bogotá)', async () => {
+      counts(0, 0, 10);
+      await expect(service.create(baseDto, client)).rejects.toThrow(
+        'máximo de reservas por hoy',
+      );
+      // 30 nov 00:00 en Bogotá = 05:00Z
+      expect(prisma.appointment.count).toHaveBeenLastCalledWith({
+        where: {
+          clientId: 'c1',
+          createdAt: { gte: new Date('2026-11-30T05:00:00Z') },
+        },
+      });
+    });
+
+    it('permite reservar por debajo de los topes', async () => {
+      counts(1, 5, 9);
+      await service.create(baseDto, client);
+      expect(prisma.appointment.create).toHaveBeenCalled();
+    });
+
+    it('los topes se configuran por entorno y 0 los desactiva', async () => {
+      config = {
+        MAX_ACTIVE_BOOKINGS_PER_BUSINESS: '0',
+        MAX_ACTIVE_BOOKINGS_TOTAL: '0',
+        MAX_BOOKINGS_PER_DAY: '0',
+      };
+      buildService();
+      counts(50, 50, 50);
+      await service.create(baseDto, client);
+      expect(prisma.appointment.count).not.toHaveBeenCalled();
+      expect(prisma.appointment.create).toHaveBeenCalled();
+    });
+
+    it('un dueño que agenda a un cliente en su negocio no pasa por los topes', async () => {
+      counts(9, 9, 99);
+      prisma.user.findUnique.mockResolvedValue({
+        isActive: true,
+        emailVerified: false,
+      });
+      await service.create({ ...baseDto, clientId: 'c9' }, owner);
+      expect(prisma.appointment.count).not.toHaveBeenCalled();
+      const lockKeys = prisma.$executeRaw.mock.calls.map(
+        (call: unknown[]) => call[1] as string,
+      );
+      expect(lockKeys).toEqual(['appointments:b1']);
+    });
+
+    it('un dueño que reserva para sí mismo en otro negocio sí pasa por los topes', async () => {
+      prisma.business.findUnique.mockResolvedValue({
+        isActive: true,
+        ownerId: 'otro-dueño',
+      });
+      counts(2, 2, 2);
+      await expect(service.create(baseDto, owner)).rejects.toThrow(
+        'citas próximas en este negocio',
+      );
+    });
   });
 
   it('rechaza si la franja ya se ocupó (chequeo dentro del lock)', async () => {

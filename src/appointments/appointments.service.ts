@@ -15,7 +15,12 @@ import { SchedulesService } from 'src/schedules/schedules.service';
 import { NotificationsService } from 'src/notifications/notifications.service';
 import { GetStatsQueryDto } from './dto/get-stats-query.dto';
 import { clientCancelError, transitionError } from './appointment-status.rules';
-import { addDays, getZonedParts, zonedTimeToUtc } from 'src/common/utils/date';
+import {
+  addDays,
+  getZonedParts,
+  zonedDayRange,
+  zonedTimeToUtc,
+} from 'src/common/utils/date';
 
 const BUSINESS_WITH_OWNER = { business: { include: { owner: true } } };
 
@@ -64,9 +69,27 @@ interface NotifiableAppointment {
   employee?: { user: { name: string } } | null;
 }
 
+/** Topes anti-abuso para quien reserva para sí mismo (0 = sin tope). */
+export interface BookingLimits {
+  /** Citas futuras activas de un cliente en un mismo negocio. */
+  perBusiness: number;
+  /** Citas futuras activas de un cliente en toda la plataforma. */
+  total: number;
+  /** Reservas creadas por un cliente en el día (incluye las que canceló). */
+  perDay: number;
+}
+
+const ACTIVE_STATUSES: AppointmentStatus[] = ['PENDING', 'CONFIRMED'];
+
+function nonNegativeInt(value: unknown, fallback: number): number {
+  const n = Number(value ?? fallback);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
 @Injectable()
 export class AppointmentsService {
   private readonly clientCancelMinHours: number;
+  private readonly limits: BookingLimits;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -76,6 +99,14 @@ export class AppointmentsService {
   ) {
     const hours = Number(config.get('CLIENT_CANCEL_MIN_HOURS') ?? 0);
     this.clientCancelMinHours = Number.isFinite(hours) && hours > 0 ? hours : 0;
+    this.limits = {
+      perBusiness: nonNegativeInt(
+        config.get('MAX_ACTIVE_BOOKINGS_PER_BUSINESS'),
+        2,
+      ),
+      total: nonNegativeInt(config.get('MAX_ACTIVE_BOOKINGS_TOTAL'), 6),
+      perDay: nonNegativeInt(config.get('MAX_BOOKINGS_PER_DAY'), 10),
+    };
   }
 
   async create(dto: CreateAppointmentDto, user: AuthUser) {
@@ -92,6 +123,12 @@ export class AppointmentsService {
     // reservar a nombre de otro cliente (ej. un walk-in que llama por
     // teléfono) en su propio negocio; en uno ajeno, solo para sí mismo.
     const clientId = await this.resolveClientId(dto, user, business.ownerId);
+
+    // Las reglas anti-abuso aplican a quien reserva para sí mismo. Un dueño
+    // que agenda a un cliente por teléfono en su negocio y el admin quedan
+    // fuera: son de confianza y no compiten por la agenda de otro.
+    const selfBooking = clientId === user.id && user.role !== 'ADMIN';
+    if (selfBooking) await this.ensureEmailVerified(user.id);
 
     // 2. Servicios: deben existir, estar activos y ser DE ESTE negocio
     // (si no, se podría armar una cita con precios de otro negocio).
@@ -130,7 +167,17 @@ export class AppointmentsService {
     // misma franja. El lock (pg_advisory_xact_lock) se libera solo al
     // terminar la transacción y funciona con PgBouncer en modo transacción.
     const appointment = await this.prisma.$transaction(async (tx) => {
+      // Lock por cliente antes que el del negocio (siempre en este orden,
+      // para no generar interbloqueos): sin él, varias reservas simultáneas
+      // del mismo cliente en negocios distintos podrían pasar el tope total.
+      if (selfBooking) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`appointments:client:${clientId}`}))`;
+      }
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`appointments:${dto.businessId}`}))`;
+
+      if (selfBooking) {
+        await this.ensureWithinBookingLimits(tx, clientId, dto.businessId);
+      }
 
       // 4. Resolver con qué trabajador queda la cita (o ninguno, si el
       // negocio no tiene trabajadores) validando disponibilidad real.
@@ -182,6 +229,69 @@ export class AppointmentsService {
     await this.notifyBooked(appointment);
 
     return appointment;
+  }
+
+  private async ensureEmailVerified(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { emailVerified: true },
+    });
+    if (!user?.emailVerified) {
+      throw new ForbiddenException(
+        'Verifica tu correo para poder reservar. Revisa tu bandeja de entrada o pide que te reenviemos el enlace desde Mi cuenta.',
+      );
+    }
+  }
+
+  // Evita que una cuenta acapare la agenda de un negocio (o de varios).
+  // Se llama dentro de la transacción, con los locks ya tomados.
+  private async ensureWithinBookingLimits(
+    tx: Prisma.TransactionClient,
+    clientId: string,
+    businessId: string,
+  ) {
+    const { perBusiness, total, perDay } = this.limits;
+    const now = new Date();
+    const upcoming = {
+      clientId,
+      status: { in: ACTIVE_STATUSES },
+      startTime: { gt: now },
+    };
+
+    const [inBusiness, overall, createdToday] = await Promise.all([
+      perBusiness > 0
+        ? tx.appointment.count({ where: { ...upcoming, businessId } })
+        : Promise.resolve(0),
+      total > 0
+        ? tx.appointment.count({ where: upcoming })
+        : Promise.resolve(0),
+      perDay > 0
+        ? tx.appointment.count({
+            where: {
+              clientId,
+              createdAt: { gte: zonedDayRange(getZonedParts(now).date).start },
+            },
+          })
+        : Promise.resolve(0),
+    ]);
+
+    if (perBusiness > 0 && inBusiness >= perBusiness) {
+      throw new BadRequestException(
+        perBusiness === 1
+          ? 'Ya tienes una cita próxima en este negocio. Cancélala o espera a que pase para reservar otra.'
+          : `Ya tienes ${perBusiness} citas próximas en este negocio. Cancela una o espera a que pase para reservar otra.`,
+      );
+    }
+    if (total > 0 && overall >= total) {
+      throw new BadRequestException(
+        `Ya tienes ${total} citas próximas en total. Cancela alguna o espera a que pase para reservar otra.`,
+      );
+    }
+    if (perDay > 0 && createdToday >= perDay) {
+      throw new BadRequestException(
+        'Alcanzaste el máximo de reservas por hoy. Podrás reservar de nuevo mañana.',
+      );
+    }
   }
 
   private async resolveClientId(

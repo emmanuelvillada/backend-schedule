@@ -61,6 +61,13 @@ import { NotificationsModule } from './notifications/notifications.module';
           .default('57'),
         REMINDER_HOURS_BEFORE: Joi.number().positive().default(24),
         CLIENT_CANCEL_MIN_HOURS: Joi.number().min(0).default(0),
+        // Topes de reservas por cliente (0 = sin tope).
+        MAX_ACTIVE_BOOKINGS_PER_BUSINESS: Joi.number()
+          .integer()
+          .min(0)
+          .default(2),
+        MAX_ACTIVE_BOOKINGS_TOTAL: Joi.number().integer().min(0).default(6),
+        MAX_BOOKINGS_PER_DAY: Joi.number().integer().min(0).default(10),
         // 'log' imprime los correos en consola en vez de enviarlos
         MAIL_TRANSPORT: Joi.string().valid('resend', 'log').default('resend'),
         // Cookie de sesión: 'none' solo si front y back están en sitios
