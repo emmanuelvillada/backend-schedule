@@ -22,6 +22,7 @@ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { RemembersModule } from './remembers/remembers.module';
 import { WhatsappModule } from './whatsapp/whatsapp.module';
 import { NotificationsModule } from './notifications/notifications.module';
+import { ChatModule } from './chat/chat.module';
 
 @Module({
   imports: [
@@ -56,6 +57,7 @@ import { NotificationsModule } from './notifications/notifications.module';
         ),
         WHATSAPP_TEMPLATE_BOOKED: Joi.string().optional().allow(''),
         WHATSAPP_TEMPLATE_STATUS: Joi.string().optional().allow(''),
+        WHATSAPP_TEMPLATE_MESSAGE: Joi.string().optional().allow(''),
         WHATSAPP_DEFAULT_COUNTRY_CODE: Joi.string()
           .pattern(/^\d{1,3}$/)
           .default('57'),
@@ -88,6 +90,7 @@ import { NotificationsModule } from './notifications/notifications.module';
     RemembersModule,
     NotificationsModule,
     WhatsappModule,
+    ChatModule,
   ],
   controllers: [AppController],
   providers: [

@@ -234,6 +234,51 @@ export class MailService {
     });
   }
 
+  // Aviso agrupado de mensajes de chat sin leer (uno por "racha" sin leer).
+  async sendUnreadMessagesEmail(email: string, name: string, from: string) {
+    const siteUrl = this.frontendUrl.split(',')[0]?.trim() ?? '';
+    const url = `${siteUrl}/mensajes`;
+    const safeName = escapeHtml(name);
+    const safeFrom = escapeHtml(from);
+
+    return this.sendEmail({
+      to: email,
+      subject: `Tienes mensajes nuevos de ${from}`,
+      html: this.buildLayout(`
+        <h2>Hola ${safeName}</h2>
+        <p>Tienes mensajes sin leer de <strong>${safeFrom}</strong> en AgendaYa.</p>
+        <p><a href="${url}">Ver mensajes</a></p>
+      `),
+      text: `Hola ${name}. Tienes mensajes sin leer de ${from} en AgendaYa. Míralos en ${url}`,
+    });
+  }
+
+  async sendAppointmentRescheduledEmail(
+    email: string,
+    clientName: string,
+    businessName: string,
+    previousStart: Date,
+    startTime: Date,
+    employeeName?: string,
+  ) {
+    const safeName = escapeHtml(clientName);
+    const safeBusiness = escapeHtml(businessName);
+    const before = this.formatDateEs(previousStart);
+    const after = this.formatDateEs(startTime);
+    const withWho = employeeName ? ` con ${employeeName}` : '';
+
+    return this.sendEmail({
+      to: email,
+      subject: `Tu cita en ${businessName} cambió de horario`,
+      html: this.buildLayout(`
+        <h2>Hola ${safeName}</h2>
+        <p><strong>${safeBusiness}</strong> movió tu cita del ${before} al <strong>${after}</strong>${escapeHtml(withWho)}.</p>
+        <p>Si el nuevo horario no te sirve, puedes cancelarla desde tu cuenta o contactar al negocio.</p>
+      `),
+      text: `Hola ${clientName}. ${businessName} movió tu cita del ${before} al ${endSentence(`${after}${withWho}`)} Si el nuevo horario no te sirve, puedes cancelarla desde tu cuenta o contactar al negocio.`,
+    });
+  }
+
   async sendAppointmentStatusEmail(
     email: string,
     clientName: string,

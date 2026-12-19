@@ -12,6 +12,7 @@ import { SchedulesService } from './schedules.service';
 import { CreateScheduleDto } from './dto/create-schedule.dto';
 import { CreateEmployeeScheduleDto } from './dto/create-employee-schedule.dto';
 import { CreateBusinessClosureDto } from './dto/create-business-closure.dto';
+import { CreateEmployeeTimeOffDto } from './dto/create-employee-time-off.dto';
 import { GetAvailabilityCalendarQueryDto } from './dto/get-availability-calendar-query.dto';
 import { GetAvailabilityQueryDto } from './dto/get-availability-query.dto';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
@@ -98,6 +99,37 @@ export class SchedulesController {
   @Roles('ADMIN', 'BUSINESS_OWNER')
   removeEmployeeSchedule(@Param('id') id: string, @GetUser() user: AuthUser) {
     return this.schedulesService.removeEmployeeSchedule(id, user);
+  }
+
+  // ─── Tiempo bloqueado de un trabajador ───────────────────────────
+
+  // EMPLOYEE: solo su propio tiempo (se valida en el service).
+  @Post('employee/:employeeId/time-off')
+  @UseGuards(RolesGuard)
+  @Roles('ADMIN', 'BUSINESS_OWNER', 'EMPLOYEE')
+  createTimeOff(
+    @Param('employeeId') employeeId: string,
+    @Body() dto: CreateEmployeeTimeOffDto,
+    @GetUser() user: AuthUser,
+  ) {
+    return this.schedulesService.createTimeOff(employeeId, dto, user);
+  }
+
+  @Get('employee/:employeeId/time-off')
+  @UseGuards(RolesGuard)
+  @Roles('ADMIN', 'BUSINESS_OWNER', 'EMPLOYEE')
+  listTimeOff(
+    @Param('employeeId') employeeId: string,
+    @GetUser() user: AuthUser,
+  ) {
+    return this.schedulesService.listTimeOff(employeeId, user);
+  }
+
+  @Delete('time-off/:id')
+  @UseGuards(RolesGuard)
+  @Roles('ADMIN', 'BUSINESS_OWNER', 'EMPLOYEE')
+  removeTimeOff(@Param('id') id: string, @GetUser() user: AuthUser) {
+    return this.schedulesService.removeTimeOff(id, user);
   }
 
   // ─── Availability ─────────────────────────────────────────────────

@@ -10,6 +10,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { CreateScheduleDto } from './dto/create-schedule.dto';
 import { CreateEmployeeScheduleDto } from './dto/create-employee-schedule.dto';
 import { CreateBusinessClosureDto } from './dto/create-business-closure.dto';
+import { CreateEmployeeTimeOffDto } from './dto/create-employee-time-off.dto';
 import { AuthUser } from 'src/auth/types/auth-user.type';
 import {
   addDays,
@@ -25,6 +26,9 @@ import {
 // duración completa del servicio quepa libre a partir de ahí.
 const SLOT_STEP_MIN = 30;
 const DEFAULT_SLOT_DURATION_MIN = 30;
+const MAX_TIME_OFF_DAYS = 60;
+const MAX_TIME_OFF_MS = MAX_TIME_OFF_DAYS * 24 * 60 * 60_000;
+const ACTIVE_STATUSES: AppointmentStatus[] = ['PENDING', 'CONFIRMED'];
 
 interface DayContext {
   businessId: string;
@@ -150,6 +154,122 @@ export class SchedulesService {
     return this.prisma.employeeSchedule.delete({ where: { id } });
   }
 
+  // ─── Tiempo bloqueado de un trabajador (almuerzo, permiso…) ───────
+
+  async createTimeOff(
+    employeeId: string,
+    dto: CreateEmployeeTimeOffDto,
+    user: AuthUser,
+  ) {
+    const employee = await this.prisma.employee.findUnique({
+      where: { id: employeeId },
+    });
+    if (!employee) throw new NotFoundException('Trabajador no encontrado');
+    // El propio trabajador bloquea su tiempo; el de otros, solo dueño/admin.
+    if (employee.userId !== user.id) {
+      await this.ensureBusinessOwnership(employee.businessId, user);
+    }
+
+    const startTime = new Date(dto.startTime);
+    const endTime = new Date(dto.endTime);
+    if (endTime <= startTime) {
+      throw new BadRequestException('El fin debe ser posterior al inicio');
+    }
+    if (endTime.getTime() <= Date.now()) {
+      throw new BadRequestException('No puedes bloquear un rango que ya pasó');
+    }
+    if (endTime.getTime() - startTime.getTime() > MAX_TIME_OFF_MS) {
+      throw new BadRequestException(
+        `Un bloqueo puede durar como máximo ${MAX_TIME_OFF_DAYS} días`,
+      );
+    }
+
+    // Mismo lock que las reservas: sin él, una reserva simultánea podría
+    // colarse en el rango entre el chequeo y el insert.
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`appointments:${employee.businessId}`}))`;
+
+      const conflicts = await tx.appointment.count({
+        where: {
+          employeeId,
+          status: { in: ACTIVE_STATUSES },
+          startTime: { lt: endTime },
+          endTime: { gt: startTime },
+        },
+      });
+      if (conflicts > 0) {
+        throw new ConflictException(
+          conflicts === 1
+            ? 'El trabajador tiene una cita en ese rango: reprográmala o cancélala primero'
+            : `El trabajador tiene ${conflicts} citas en ese rango: reprográmalas o cancélalas primero`,
+        );
+      }
+
+      return tx.employeeTimeOff.create({
+        data: { employeeId, startTime, endTime, reason: dto.reason?.trim() },
+      });
+    });
+  }
+
+  // Bloqueos que aún no terminan. Los ve el dueño/admin o el propio trabajador.
+  async listTimeOff(employeeId: string, user: AuthUser) {
+    const employee = await this.prisma.employee.findUnique({
+      where: { id: employeeId },
+    });
+    if (!employee) throw new NotFoundException('Trabajador no encontrado');
+    if (employee.userId !== user.id) {
+      await this.ensureBusinessOwnership(employee.businessId, user);
+    }
+    return this.prisma.employeeTimeOff.findMany({
+      where: { employeeId, endTime: { gt: new Date() } },
+      orderBy: { startTime: 'asc' },
+    });
+  }
+
+  async removeTimeOff(id: string, user: AuthUser) {
+    const timeOff = await this.prisma.employeeTimeOff.findUnique({
+      where: { id },
+      include: { employee: { select: { businessId: true, userId: true } } },
+    });
+    if (!timeOff) throw new NotFoundException('Bloqueo no encontrado');
+    if (timeOff.employee.userId !== user.id) {
+      await this.ensureBusinessOwnership(timeOff.employee.businessId, user);
+    }
+    await this.prisma.employeeTimeOff.delete({ where: { id } });
+    return { message: 'Bloqueo eliminado' };
+  }
+
+  /**
+   * ¿El trabajador está libre en [startTime, endTime)? Sin citas activas
+   * (salvo `excludeAppointmentId`, la cita que se está reprogramando) ni
+   * tiempo bloqueado en ese rango. No revisa su horario: eso es getOpenHours.
+   */
+  async isEmployeeFree(
+    employeeId: string,
+    startTime: Date,
+    endTime: Date,
+    db: Prisma.TransactionClient = this.prisma,
+    excludeAppointmentId?: string,
+  ): Promise<boolean> {
+    const overlap = { startTime: { lt: endTime }, endTime: { gt: startTime } };
+    const [appointment, timeOff] = await Promise.all([
+      db.appointment.findFirst({
+        where: {
+          employeeId,
+          status: { in: ACTIVE_STATUSES },
+          ...overlap,
+          ...(excludeAppointmentId && { id: { not: excludeAppointmentId } }),
+        },
+        select: { id: true },
+      }),
+      db.employeeTimeOff.findFirst({
+        where: { employeeId, ...overlap },
+        select: { id: true },
+      }),
+    ]);
+    return !appointment && !timeOff;
+  }
+
   // ─── Availability (usado por Appointments) ────────────────────────
   //
   // `date` y los horarios "HH:mm" son hora local del negocio
@@ -242,7 +362,7 @@ export class SchedulesService {
     ]);
     const employeeIds = employees.map((e) => e.id);
 
-    const [employeeSchedules, appointments] = await Promise.all([
+    const [employeeSchedules, appointments, timeOff] = await Promise.all([
       employeeIds.length > 0
         ? this.prisma.employeeSchedule.findMany({
             where: { employeeId: { in: employeeIds } },
@@ -261,7 +381,19 @@ export class SchedulesService {
         },
         select: { startTime: true, endTime: true, employeeId: true },
       }),
+      // El tiempo bloqueado cuenta como ocupado, igual que una cita.
+      employeeIds.length > 0
+        ? this.prisma.employeeTimeOff.findMany({
+            where: {
+              employeeId: { in: employeeIds },
+              startTime: { lt: rangeEnd },
+              endTime: { gt: rangeStart },
+            },
+            select: { startTime: true, endTime: true, employeeId: true },
+          })
+        : Promise.resolve([]),
     ]);
+    const busy = [...appointments, ...timeOff];
 
     const closed = new Set(closures.map((c) => c.date));
     const businessHours = (dayOfWeek: number) => {
@@ -292,7 +424,7 @@ export class SchedulesService {
         durationMin,
         now,
       };
-      const inDay = appointments.filter(
+      const inDay = busy.filter(
         (a) => a.startTime < ctx.range.end && a.endTime > ctx.range.start,
       );
 
@@ -385,6 +517,8 @@ export class SchedulesService {
     endTime: Date,
     // Permite correr los chequeos dentro de la transacción de la reserva.
     db: Prisma.TransactionClient = this.prisma,
+    // Al reprogramar, la propia cita no cuenta como conflicto.
+    excludeAppointmentId?: string,
   ): Promise<string | null> {
     const employees = await db.employee.findMany({
       where: { businessId },
@@ -395,15 +529,14 @@ export class SchedulesService {
       const hours = await this.getOpenHours(businessId, employee.id, dayOfWeek);
       if (!hours || !this.isWithinHours(startTime, endTime, hours)) continue;
 
-      const conflict = await db.appointment.findFirst({
-        where: {
-          employeeId: employee.id,
-          status: { in: ['PENDING', 'CONFIRMED'] },
-          startTime: { lt: endTime },
-          endTime: { gt: startTime },
-        },
-      });
-      if (!conflict) return employee.id;
+      const free = await this.isEmployeeFree(
+        employee.id,
+        startTime,
+        endTime,
+        db,
+        excludeAppointmentId,
+      );
+      if (free) return employee.id;
     }
 
     return null;
@@ -420,12 +553,22 @@ export class SchedulesService {
     );
     if (!hours) return []; // Ni el trabajador ni el negocio abren ese día
 
-    const appointments = await this.prisma.appointment.findMany({
-      where: { employeeId, ...this.dayAppointmentsWhere(ctx) },
-      select: { startTime: true, endTime: true },
-    });
+    const [appointments, timeOff] = await Promise.all([
+      this.prisma.appointment.findMany({
+        where: { employeeId, ...this.dayAppointmentsWhere(ctx) },
+        select: { startTime: true, endTime: true },
+      }),
+      this.prisma.employeeTimeOff.findMany({
+        where: {
+          employeeId,
+          startTime: { lt: ctx.range.end },
+          endTime: { gt: ctx.range.start },
+        },
+        select: { startTime: true, endTime: true },
+      }),
+    ]);
 
-    return this.filterAvailable(ctx, hours, appointments);
+    return this.filterAvailable(ctx, hours, [...appointments, ...timeOff]);
   }
 
   private async getBusinessLevelSlots(ctx: DayContext): Promise<string[]> {

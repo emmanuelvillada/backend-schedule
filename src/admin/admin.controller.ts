@@ -15,6 +15,9 @@ import { AuthUser } from 'src/auth/types/auth-user.type';
 import { FindAdminBusinessesQueryDto } from './dto/find-admin-businesses-query.dto';
 import { FindAdminUsersQueryDto } from './dto/find-admin-users-query.dto';
 import { UpdateActiveStatusDto } from './dto/update-active-status.dto';
+import { ApproveBusinessDto } from './dto/approve-business.dto';
+import { RejectBusinessDto } from './dto/reject-business.dto';
+import { UpdateSubscriptionDto } from './dto/update-subscription.dto';
 
 @Controller('admin')
 @UseGuards(RolesGuard)
@@ -33,6 +36,24 @@ export class AdminController {
     @Body() dto: UpdateActiveStatusDto,
   ) {
     return this.adminService.setBusinessActive(id, dto.isActive);
+  }
+
+  @Patch('businesses/:id/approve')
+  approveBusiness(@Param('id') id: string, @Body() dto: ApproveBusinessDto) {
+    return this.adminService.approveBusiness(id, dto.days);
+  }
+
+  @Patch('businesses/:id/reject')
+  rejectBusiness(@Param('id') id: string, @Body() dto: RejectBusinessDto) {
+    return this.adminService.rejectBusiness(id, dto.reason);
+  }
+
+  @Patch('businesses/:id/subscription')
+  updateSubscription(
+    @Param('id') id: string,
+    @Body() dto: UpdateSubscriptionDto,
+  ) {
+    return this.adminService.updateSubscription(id, dto);
   }
 
   @Get('users')

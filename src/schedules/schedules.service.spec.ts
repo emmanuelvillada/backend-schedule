@@ -7,7 +7,18 @@ describe('SchedulesService', () => {
     employee: { findMany: jest.Mock };
     employeeSchedule: { findFirst: jest.Mock };
     schedule: { findFirst: jest.Mock };
-    appointment: { findMany: jest.Mock; findFirst: jest.Mock };
+    appointment: {
+      findMany: jest.Mock;
+      findFirst: jest.Mock;
+      count: jest.Mock;
+    };
+    employeeTimeOff: {
+      findFirst: jest.Mock;
+      findMany: jest.Mock;
+      create: jest.Mock;
+    };
+    $executeRaw: jest.Mock;
+    $transaction: jest.Mock;
   };
   let service: SchedulesService;
 
@@ -30,8 +41,21 @@ describe('SchedulesService', () => {
       appointment: {
         findMany: jest.fn().mockResolvedValue([]),
         findFirst: jest.fn().mockResolvedValue(null),
+        count: jest.fn().mockResolvedValue(0),
       },
+      employeeTimeOff: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest
+          .fn()
+          .mockImplementation(({ data }: { data: unknown }) => data),
+      },
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      $transaction: jest.fn(),
     };
+    prisma.$transaction.mockImplementation((fn: (tx: unknown) => unknown) =>
+      fn(prisma),
+    );
     service = new SchedulesService(prisma as unknown as PrismaService);
   });
 
@@ -169,6 +193,158 @@ describe('SchedulesService', () => {
       );
       expect(id).toBe('e2');
     });
+
+    it('salta al trabajador con tiempo bloqueado en ese rango', async () => {
+      prisma.employee.findMany.mockResolvedValue([{ id: 'e1' }, { id: 'e2' }]);
+      prisma.schedule.findFirst.mockResolvedValue({
+        openTime: '09:00',
+        closeTime: '18:00',
+      });
+      prisma.employeeTimeOff.findFirst.mockImplementation(
+        ({ where }: { where: { employeeId: string } }) =>
+          Promise.resolve(where.employeeId === 'e1' ? { id: 't1' } : null),
+      );
+
+      const id = await service.findAvailableEmployee(
+        'b1',
+        new Date('2026-12-01T17:00:00Z'), // 12:00
+        new Date('2026-12-01T17:30:00Z'),
+      );
+      expect(id).toBe('e2');
+    });
+
+    it('al reprogramar, la propia cita no cuenta como conflicto', async () => {
+      prisma.employee.findMany.mockResolvedValue([{ id: 'e1' }]);
+      await service.findAvailableEmployee(
+        'b1',
+        new Date('2026-12-01T14:00:00Z'),
+        new Date('2026-12-01T14:30:00Z'),
+        undefined,
+        'a1',
+      );
+      expect(prisma.appointment.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            employeeId: 'e1',
+            id: { not: 'a1' },
+          }) as unknown,
+        }),
+      );
+    });
+  });
+
+  describe('getAvailableSlots con trabajador', () => {
+    it('no ofrece turnos dentro del tiempo bloqueado', async () => {
+      prisma.employeeTimeOff.findMany.mockResolvedValue([
+        {
+          // 09:30–10:30 en Bogotá
+          startTime: new Date('2026-12-01T14:30:00Z'),
+          endTime: new Date('2026-12-01T15:30:00Z'),
+        },
+      ]);
+      const slots = await service.getAvailableSlots('b1', '2026-12-01', 'e1');
+      expect(slots).toEqual(['09:00', '10:30']);
+    });
+  });
+
+  describe('createTimeOff', () => {
+    const owner = {
+      id: 'o1',
+      email: 'o@x.co',
+      role: 'BUSINESS_OWNER',
+    } as const;
+    const employee = { id: 'e1', businessId: 'b1', userId: 'u-e1' };
+
+    beforeEach(() => {
+      (prisma.employee as unknown as { findUnique: jest.Mock }).findUnique =
+        jest.fn().mockResolvedValue(employee);
+      jest
+        .spyOn(
+          service as unknown as {
+            ensureBusinessOwnership: () => Promise<void>;
+          },
+          'ensureBusinessOwnership',
+        )
+        .mockResolvedValue(undefined);
+    });
+
+    it('crea el bloqueo con el lock del negocio', async () => {
+      const result = await service.createTimeOff(
+        'e1',
+        {
+          startTime: '2026-12-01T12:00:00-05:00',
+          endTime: '2026-12-01T13:00:00-05:00',
+          reason: ' Almuerzo ',
+        },
+        owner,
+      );
+      expect(result).toEqual({
+        employeeId: 'e1',
+        startTime: new Date('2026-12-01T17:00:00Z'),
+        endTime: new Date('2026-12-01T18:00:00Z'),
+        reason: 'Almuerzo',
+      });
+      expect(prisma.$executeRaw.mock.calls[0][1]).toBe('appointments:b1');
+    });
+
+    it('un trabajador bloquea su propio tiempo, pero no el de otro', async () => {
+      const ownership = jest
+        .spyOn(
+          service as unknown as {
+            ensureBusinessOwnership: () => Promise<void>;
+          },
+          'ensureBusinessOwnership',
+        )
+        .mockRejectedValue(new Error('No tienes permiso sobre este negocio'));
+      const worker = { id: 'u-e1', email: 'e@x.co', role: 'EMPLOYEE' } as const;
+      const range = {
+        startTime: '2026-12-01T12:00:00-05:00',
+        endTime: '2026-12-01T13:00:00-05:00',
+      };
+
+      // e1 es el propio trabajador (userId u-e1): no pasa por el dueño.
+      await expect(
+        service.createTimeOff('e1', range, worker),
+      ).resolves.toBeDefined();
+      expect(ownership).not.toHaveBeenCalled();
+
+      // e2 es de otro usuario: se exige ser dueño, y no lo es.
+      (prisma.employee as unknown as { findUnique: jest.Mock }).findUnique =
+        jest.fn().mockResolvedValue({ ...employee, id: 'e2', userId: 'u-e2' });
+      await expect(service.createTimeOff('e2', range, worker)).rejects.toThrow(
+        'No tienes permiso',
+      );
+    });
+
+    it('rechaza si choca con citas activas del trabajador', async () => {
+      prisma.appointment.count.mockResolvedValue(2);
+      await expect(
+        service.createTimeOff(
+          'e1',
+          {
+            startTime: '2026-12-01T12:00:00-05:00',
+            endTime: '2026-12-01T13:00:00-05:00',
+          },
+          owner,
+        ),
+      ).rejects.toThrow('tiene 2 citas en ese rango');
+      expect(prisma.employeeTimeOff.create).not.toHaveBeenCalled();
+    });
+
+    it('rechaza rangos invertidos, pasados o demasiado largos', async () => {
+      const attempt = (startTime: string, endTime: string) =>
+        service.createTimeOff('e1', { startTime, endTime }, owner);
+
+      await expect(
+        attempt('2026-12-01T13:00:00-05:00', '2026-12-01T12:00:00-05:00'),
+      ).rejects.toThrow('posterior al inicio');
+      await expect(
+        attempt('2026-11-29T08:00:00-05:00', '2026-11-29T09:00:00-05:00'),
+      ).rejects.toThrow('ya pasó');
+      await expect(
+        attempt('2026-12-01T00:00:00-05:00', '2027-03-01T00:00:00-05:00'),
+      ).rejects.toThrow('como máximo 60 días');
+    });
   });
 });
 
@@ -189,6 +365,7 @@ describe('SchedulesService.getAvailabilityCalendar', () => {
       endTime: string;
     }[];
     appointments?: { startTime: Date; endTime: Date; employeeId: string }[];
+    timeOff?: { startTime: Date; endTime: Date; employeeId: string }[];
   }) {
     const prisma = {
       businessClosure: {
@@ -201,6 +378,9 @@ describe('SchedulesService.getAvailabilityCalendar', () => {
       },
       appointment: {
         findMany: jest.fn().mockResolvedValue(data.appointments ?? []),
+      },
+      employeeTimeOff: {
+        findMany: jest.fn().mockResolvedValue(data.timeOff ?? []),
       },
     };
     return {
@@ -268,6 +448,23 @@ describe('SchedulesService.getAvailabilityCalendar', () => {
     });
     const result = await service.getAvailabilityCalendar('b1', '2026-11-30', 1);
     expect(result['2026-11-30']).toEqual(['09:30', '14:00', '14:30']);
+  });
+
+  it('el tiempo bloqueado de un trabajador cuenta como ocupado', async () => {
+    const { service } = build({
+      schedules: [{ dayOfWeek: MON, openTime: '09:00', closeTime: '10:00' }],
+      employees: [{ id: 'e1' }],
+      timeOff: [
+        {
+          // 09:00–09:30 en Bogotá
+          startTime: new Date('2026-11-30T14:00:00Z'),
+          endTime: new Date('2026-11-30T14:30:00Z'),
+          employeeId: 'e1',
+        },
+      ],
+    });
+    const result = await service.getAvailabilityCalendar('b1', '2026-11-30', 1);
+    expect(result['2026-11-30']).toEqual(['09:30']);
   });
 
   it('con trabajador elegido, solo usa su horario y sus citas', async () => {

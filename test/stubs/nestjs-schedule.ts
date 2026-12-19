@@ -7,6 +7,7 @@ export const Cron = (): MethodDecorator => () => undefined;
 
 export enum CronExpression {
   EVERY_MINUTE = '0 * * * * *',
+  EVERY_5_MINUTES = '0 */5 * * * *',
   EVERY_10_MINUTES = '0 */10 * * * *',
   EVERY_HOUR = '0 0 * * * *',
 }

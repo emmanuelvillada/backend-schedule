@@ -119,9 +119,50 @@ export class NotificationsService {
     ]);
   }
 
+  // Solo por email: WhatsApp necesitaría una plantilla nueva aprobada por Meta.
+  async notifyAppointmentRescheduled(
+    data: AppointmentNotificationData,
+    previousStart: Date,
+  ): Promise<void> {
+    await this.safe('email de cita reprogramada', () =>
+      this.mail.sendAppointmentRescheduledEmail(
+        data.client.email,
+        data.client.name,
+        data.businessName,
+        previousStart,
+        data.startTime,
+        data.employeeName,
+      ),
+    );
+  }
+
+  // Mensajes de chat sin leer: email siempre y WhatsApp si aplica. Nunca lanza.
+  async notifyUnreadMessages(
+    recipient: NotificationRecipient,
+    from: string,
+  ): Promise<void> {
+    await Promise.all([
+      this.safe('email de mensajes sin leer', () =>
+        this.mail.sendUnreadMessagesEmail(
+          recipient.email,
+          recipient.name,
+          from,
+        ),
+      ),
+      this.wantsWhatsapp(recipient, 'message') &&
+        this.safe('WhatsApp de mensajes sin leer', () =>
+          this.whatsapp.sendUnreadMessages(
+            recipient.phone as string,
+            recipient.name,
+            from,
+          ),
+        ),
+    ]);
+  }
+
   private wantsWhatsapp(
     client: NotificationRecipient,
-    kind: 'reminder' | 'booked' | 'status',
+    kind: 'reminder' | 'booked' | 'status' | 'message',
   ): boolean {
     return (
       client.whatsappOptIn && !!client.phone && this.whatsapp.canSend(kind)

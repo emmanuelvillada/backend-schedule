@@ -40,6 +40,7 @@ export class WhatsappService {
     reminder?: string;
     booked?: string;
     status?: string;
+    message?: string;
   };
 
   constructor(private readonly config: ConfigService) {
@@ -65,6 +66,8 @@ export class WhatsappService {
         'appointment_reminder',
       booked: this.config.get<string>('WHATSAPP_TEMPLATE_BOOKED') || undefined,
       status: this.config.get<string>('WHATSAPP_TEMPLATE_STATUS') || undefined,
+      message:
+        this.config.get<string>('WHATSAPP_TEMPLATE_MESSAGE') || undefined,
     };
   }
 
@@ -102,6 +105,12 @@ export class WhatsappService {
       formatDateEs(data.startTime),
       STATUS_LABELS[status],
     ]);
+  }
+
+  // Mensajes de chat sin leer.
+  // Plantilla: {{1}} nombre, {{2}} de quién ("Barbería X" o "Ana y 2 más")
+  async sendUnreadMessages(to: string, name: string, from: string) {
+    return this.sendTemplate(to, this.templates.message, [name, from]);
   }
 
   /**
