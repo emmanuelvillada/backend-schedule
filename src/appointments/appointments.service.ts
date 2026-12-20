@@ -15,9 +15,33 @@ import { SchedulesService } from 'src/schedules/schedules.service';
 import { NotificationsService } from 'src/notifications/notifications.service';
 import { GetStatsQueryDto } from './dto/get-stats-query.dto';
 import { clientCancelError, transitionError } from './appointment-status.rules';
-import { addDays, getZonedParts, zonedTimeToUtc } from 'src/common/utils/date';
+import {
+  BUSINESS_ACCESS_SELECT,
+  isBusinessOperational,
+} from 'src/business/business-visibility';
+import { FindBusinessAppointmentsQueryDto } from './dto/find-business-appointments-query.dto';
+import { GetAgendaQueryDto } from './dto/get-agenda-query.dto';
+import { RescheduleAppointmentDto } from './dto/reschedule-appointment.dto';
+import {
+  addDays,
+  dayOfWeekOf,
+  getZonedParts,
+  zonedDayRange,
+  zonedTimeToUtc,
+} from 'src/common/utils/date';
 
-const BUSINESS_WITH_OWNER = { business: { include: { owner: true } } };
+// Nunca `owner: true` / `user: true`: traerían el hash de la contraseña y
+// estas citas se devuelven tal cual al frontend.
+const BUSINESS_WITH_OWNER = {
+  business: {
+    include: { owner: { select: { id: true, name: true, email: true } } },
+  },
+};
+const EMPLOYEE_WITH_NAME = {
+  employee: {
+    include: { user: { select: { id: true, name: true, avatarUrl: true } } },
+  },
+};
 
 const STATUS_ORDER = [
   'PENDING',
@@ -47,9 +71,17 @@ const FULL_APPOINTMENT_INCLUDE = {
       whatsappOptIn: true,
     },
   },
-  employee: { include: { user: true } },
+  ...EMPLOYEE_WITH_NAME,
   payment: true,
   ...BUSINESS_WITH_OWNER,
+};
+
+// Lo que necesita una tarjeta de cita en el panel del negocio.
+const BUSINESS_LIST_INCLUDE = {
+  services: { include: { service: true } },
+  client: { select: { id: true, name: true, email: true, phone: true } },
+  ...EMPLOYEE_WITH_NAME,
+  payment: true,
 };
 
 interface NotifiableAppointment {
@@ -59,14 +91,32 @@ interface NotifiableAppointment {
     name: string;
     phone: string | null;
     whatsappOptIn: boolean;
-  };
+  } | null;
   business: { name: string };
   employee?: { user: { name: string } } | null;
+}
+
+/** Topes anti-abuso para quien reserva para sí mismo (0 = sin tope). */
+export interface BookingLimits {
+  /** Citas futuras activas de un cliente en un mismo negocio. */
+  perBusiness: number;
+  /** Citas futuras activas de un cliente en toda la plataforma. */
+  total: number;
+  /** Reservas creadas por un cliente en el día (incluye las que canceló). */
+  perDay: number;
+}
+
+const ACTIVE_STATUSES: AppointmentStatus[] = ['PENDING', 'CONFIRMED'];
+
+function nonNegativeInt(value: unknown, fallback: number): number {
+  const n = Number(value ?? fallback);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
 
 @Injectable()
 export class AppointmentsService {
   private readonly clientCancelMinHours: number;
+  private readonly limits: BookingLimits;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -76,22 +126,48 @@ export class AppointmentsService {
   ) {
     const hours = Number(config.get('CLIENT_CANCEL_MIN_HOURS') ?? 0);
     this.clientCancelMinHours = Number.isFinite(hours) && hours > 0 ? hours : 0;
+    this.limits = {
+      perBusiness: nonNegativeInt(
+        config.get('MAX_ACTIVE_BOOKINGS_PER_BUSINESS'),
+        2,
+      ),
+      total: nonNegativeInt(config.get('MAX_ACTIVE_BOOKINGS_TOTAL'), 6),
+      perDay: nonNegativeInt(config.get('MAX_BOOKINGS_PER_DAY'), 10),
+    };
   }
 
   async create(dto: CreateAppointmentDto, user: AuthUser) {
-    // 0. El negocio debe existir y estar activo.
+    // 0. El negocio debe existir y estar operativo (activo, aprobado por el
+    // admin y con vigencia). El admin puede reservar igual (soporte).
     const business = await this.prisma.business.findUnique({
       where: { id: dto.businessId },
-      select: { isActive: true, ownerId: true },
+      select: { ...BUSINESS_ACCESS_SELECT, ownerId: true },
     });
-    if (!business || !business.isActive) {
+    if (
+      !business ||
+      (!isBusinessOperational(business) && user.role !== 'ADMIN')
+    ) {
       throw new BadRequestException('El negocio no existe o no está activo');
     }
+
+    // Un trabajador agenda clientes solo en el negocio donde trabaja y
+    // siempre con él mismo (su propia agenda, no la de sus compañeros).
+    const employeeIdRequested =
+      user.role === 'EMPLOYEE'
+        ? await this.resolveOwnEmployeeId(dto, user)
+        : dto.employeeId;
 
     // 1. Un CLIENT solo puede reservar para sí mismo. Un dueño solo puede
     // reservar a nombre de otro cliente (ej. un walk-in que llama por
     // teléfono) en su propio negocio; en uno ajeno, solo para sí mismo.
-    const clientId = await this.resolveClientId(dto, user, business.ownerId);
+    const client = await this.resolveClient(dto, user, business.ownerId);
+    const { clientId } = client;
+
+    // Las reglas anti-abuso aplican a quien reserva para sí mismo. Un dueño
+    // que agenda a un cliente por teléfono en su negocio y el admin quedan
+    // fuera: son de confianza y no compiten por la agenda de otro.
+    const selfBooking = clientId === user.id && user.role !== 'ADMIN';
+    if (selfBooking) await this.ensureEmailVerified(user.id);
 
     // 2. Servicios: deben existir, estar activos y ser DE ESTE negocio
     // (si no, se podría armar una cita con precios de otro negocio).
@@ -130,12 +206,23 @@ export class AppointmentsService {
     // misma franja. El lock (pg_advisory_xact_lock) se libera solo al
     // terminar la transacción y funciona con PgBouncer en modo transacción.
     const appointment = await this.prisma.$transaction(async (tx) => {
+      // Lock por cliente antes que el del negocio (siempre en este orden,
+      // para no generar interbloqueos): sin él, varias reservas simultáneas
+      // del mismo cliente en negocios distintos podrían pasar el tope total.
+      if (selfBooking) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`appointments:client:${clientId}`}))`;
+      }
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`appointments:${dto.businessId}`}))`;
+
+      if (selfBooking) {
+        await this.ensureWithinBookingLimits(tx, user.id, dto.businessId);
+      }
 
       // 4. Resolver con qué trabajador queda la cita (o ninguno, si el
       // negocio no tiene trabajadores) validando disponibilidad real.
       const employeeId = await this.resolveEmployee(
-        dto,
+        dto.businessId,
+        employeeIdRequested,
         startTime,
         endTime,
         tx,
@@ -165,6 +252,10 @@ export class AppointmentsService {
           endTime,
           businessId: dto.businessId,
           clientId,
+          guestName: client.guestName,
+          guestPhone: client.guestPhone,
+          // Lo agenda el propio negocio: no hace falta que lo confirme.
+          ...(client.onBehalf && { status: 'CONFIRMED' as const }),
           employeeId,
           services: {
             create: services.map((s) => ({
@@ -184,15 +275,117 @@ export class AppointmentsService {
     return appointment;
   }
 
-  private async resolveClientId(
+  private async ensureEmailVerified(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { emailVerified: true },
+    });
+    if (!user?.emailVerified) {
+      throw new ForbiddenException(
+        'Verifica tu correo para poder reservar. Revisa tu bandeja de entrada o pide que te reenviemos el enlace desde Mi cuenta.',
+      );
+    }
+  }
+
+  // Evita que una cuenta acapare la agenda de un negocio (o de varios).
+  // Se llama dentro de la transacción, con los locks ya tomados.
+  private async ensureWithinBookingLimits(
+    tx: Prisma.TransactionClient,
+    clientId: string,
+    businessId: string,
+  ) {
+    const { perBusiness, total, perDay } = this.limits;
+    const now = new Date();
+    const upcoming = {
+      clientId,
+      status: { in: ACTIVE_STATUSES },
+      startTime: { gt: now },
+    };
+
+    const [inBusiness, overall, createdToday] = await Promise.all([
+      perBusiness > 0
+        ? tx.appointment.count({ where: { ...upcoming, businessId } })
+        : Promise.resolve(0),
+      total > 0
+        ? tx.appointment.count({ where: upcoming })
+        : Promise.resolve(0),
+      perDay > 0
+        ? tx.appointment.count({
+            where: {
+              clientId,
+              createdAt: { gte: zonedDayRange(getZonedParts(now).date).start },
+            },
+          })
+        : Promise.resolve(0),
+    ]);
+
+    if (perBusiness > 0 && inBusiness >= perBusiness) {
+      throw new BadRequestException(
+        perBusiness === 1
+          ? 'Ya tienes una cita próxima en este negocio. Cancélala o espera a que pase para reservar otra.'
+          : `Ya tienes ${perBusiness} citas próximas en este negocio. Cancela una o espera a que pase para reservar otra.`,
+      );
+    }
+    if (total > 0 && overall >= total) {
+      throw new BadRequestException(
+        `Ya tienes ${total} citas próximas en total. Cancela alguna o espera a que pase para reservar otra.`,
+      );
+    }
+    if (perDay > 0 && createdToday >= perDay) {
+      throw new BadRequestException(
+        'Alcanzaste el máximo de reservas por hoy. Podrás reservar de nuevo mañana.',
+      );
+    }
+  }
+
+  // Para un EMPLOYEE: su propio id de trabajador, validando que el negocio
+  // sea el suyo y que no intente asignar la cita a un compañero.
+  private async resolveOwnEmployeeId(
+    dto: CreateAppointmentDto,
+    user: AuthUser,
+  ): Promise<string> {
+    const me = await this.prisma.employee.findUnique({
+      where: { userId: user.id },
+      select: { id: true, businessId: true },
+    });
+    if (!me || me.businessId !== dto.businessId) {
+      throw new ForbiddenException(
+        'Solo puedes agendar en el negocio donde trabajas',
+      );
+    }
+    if (dto.employeeId && dto.employeeId !== me.id) {
+      throw new ForbiddenException('Solo puedes agendar citas contigo');
+    }
+    return me.id;
+  }
+
+  // A nombre de quién queda la cita. `onBehalf` = la agenda el negocio (o
+  // el admin) para otra persona: con cuenta (clientId / clientEmail) o sin
+  // cuenta (guestName / guestPhone).
+  private async resolveClient(
     dto: CreateAppointmentDto,
     user: AuthUser,
     businessOwnerId: string,
-  ): Promise<string> {
-    if (user.role === 'CLIENT') return user.id;
+  ): Promise<{
+    clientId: string | null;
+    guestName?: string;
+    guestPhone?: string;
+    onBehalf: boolean;
+  }> {
+    const self = { clientId: user.id, onBehalf: false };
+    if (user.role === 'CLIENT') return self;
 
-    const clientId = dto.clientId ?? user.id;
-    if (clientId === user.id) return clientId;
+    const forSomeoneElse =
+      (dto.clientId && dto.clientId !== user.id) ||
+      !!dto.clientEmail ||
+      !!dto.guestName;
+    if (!forSomeoneElse) {
+      // Un trabajador solo agenda a clientes; no se reserva a sí mismo aquí.
+      if (user.role === 'EMPLOYEE') {
+        throw new BadRequestException('Indica el nombre del cliente');
+      }
+      return self;
+    }
 
     if (user.role === 'BUSINESS_OWNER' && businessOwnerId !== user.id) {
       throw new ForbiddenException(
@@ -200,63 +393,94 @@ export class AppointmentsService {
       );
     }
 
-    const client = await this.prisma.user.findUnique({
-      where: { id: clientId },
-      select: { isActive: true },
-    });
-    if (!client || !client.isActive) {
-      throw new BadRequestException('El cliente no existe o está inactivo');
+    if (dto.clientId && dto.clientId !== user.id) {
+      const client = await this.prisma.user.findUnique({
+        where: { id: dto.clientId },
+        select: { isActive: true },
+      });
+      if (!client || !client.isActive) {
+        throw new BadRequestException('El cliente no existe o está inactivo');
+      }
+      return { clientId: dto.clientId, onBehalf: true };
     }
-    return clientId;
+
+    // Si ya tiene cuenta con ese correo, la cita aparece en su cuenta y le
+    // llegan los avisos.
+    if (dto.clientEmail) {
+      const existing = await this.prisma.user.findFirst({
+        where: {
+          email: { equals: dto.clientEmail.trim(), mode: 'insensitive' },
+          isActive: true,
+        },
+        select: { id: true },
+      });
+      if (existing) return { clientId: existing.id, onBehalf: true };
+    }
+
+    const guestName = dto.guestName?.trim();
+    if (!guestName) {
+      throw new BadRequestException(
+        'Indica el nombre del cliente (no hay una cuenta con ese correo)',
+      );
+    }
+    return {
+      clientId: null,
+      guestName,
+      guestPhone: dto.guestPhone?.trim() || undefined,
+      onBehalf: true,
+    };
   }
 
-  // Si el cliente eligió un trabajador, valida que sea de ese negocio y que
-  // esté libre. Si no eligió y el negocio tiene trabajadores, le asigna
-  // automáticamente uno disponible. Si el negocio no tiene trabajadores,
-  // conserva el comportamiento original (chequeo a nivel de todo el negocio).
+  // Si se eligió un trabajador, valida que sea de ese negocio y que esté
+  // libre (sin citas ni tiempo bloqueado). Si no y el negocio tiene
+  // trabajadores, asigna automáticamente uno disponible. Si el negocio no
+  // tiene trabajadores, el chequeo es a nivel de todo el negocio.
+  // `excludeAppointmentId`: al reprogramar, la propia cita no es conflicto.
   private async resolveEmployee(
-    dto: CreateAppointmentDto,
+    businessId: string,
+    requestedEmployeeId: string | null | undefined,
     startTime: Date,
     endTime: Date,
     db: Prisma.TransactionClient,
+    excludeAppointmentId?: string,
   ): Promise<string | null> {
-    if (dto.employeeId) {
+    if (requestedEmployeeId) {
       const employee = await db.employee.findUnique({
-        where: { id: dto.employeeId },
+        where: { id: requestedEmployeeId },
       });
-      if (!employee || employee.businessId !== dto.businessId) {
+      if (!employee || employee.businessId !== businessId) {
         throw new BadRequestException(
           'El trabajador seleccionado no pertenece a este negocio',
         );
       }
 
-      const conflict = await db.appointment.findFirst({
-        where: {
-          employeeId: dto.employeeId,
-          status: { in: ['PENDING', 'CONFIRMED'] },
-          startTime: { lt: endTime },
-          endTime: { gt: startTime },
-        },
-      });
-      if (conflict) {
+      const free = await this.schedulesService.isEmployeeFree(
+        requestedEmployeeId,
+        startTime,
+        endTime,
+        db,
+        excludeAppointmentId,
+      );
+      if (!free) {
         throw new BadRequestException(
           'El horario seleccionado ya no está disponible',
         );
       }
-      return dto.employeeId;
+      return requestedEmployeeId;
     }
 
     const employeeCount = await db.employee.count({
-      where: { businessId: dto.businessId },
+      where: { businessId },
     });
 
     if (employeeCount === 0) {
       const conflict = await db.appointment.findFirst({
         where: {
-          businessId: dto.businessId,
+          businessId,
           status: { in: ['PENDING', 'CONFIRMED'] },
           startTime: { lt: endTime },
           endTime: { gt: startTime },
+          ...(excludeAppointmentId && { id: { not: excludeAppointmentId } }),
         },
       });
       if (conflict) {
@@ -269,10 +493,11 @@ export class AppointmentsService {
 
     const availableEmployeeId =
       await this.schedulesService.findAvailableEmployee(
-        dto.businessId,
+        businessId,
         startTime,
         endTime,
         db,
+        excludeAppointmentId,
       );
     if (!availableEmployeeId) {
       // Puede ser que todos estén ocupados o que nadie atienda a esa hora.
@@ -283,22 +508,158 @@ export class AppointmentsService {
     return availableEmployeeId;
   }
 
-  async findAllByBusiness(businessId: string, user: AuthUser) {
+  async findAllByBusiness(
+    businessId: string,
+    user: AuthUser,
+    query: FindBusinessAppointmentsQueryDto = {},
+  ) {
     await this.ensureBusinessAccess(businessId, user);
 
-    // Un EMPLOYEE ve solo sus propias citas; dueño/admin ven todas.
+    if (query.from && query.to && query.from > query.to) {
+      throw new BadRequestException('from no puede ser posterior a to');
+    }
+
+    // Un EMPLOYEE ve solo sus propias citas (ignora employeeId); dueño/admin
+    // ven todas o las de un trabajador.
     const employeeScope = await this.getEmployeeScope(businessId, user);
+    const employeeFilter =
+      'employeeId' in employeeScope
+        ? employeeScope
+        : query.employeeId
+          ? { employeeId: query.employeeId }
+          : {};
+
+    const startTime: Prisma.DateTimeFilter = {
+      ...(query.from && { gte: zonedDayRange(query.from).start }),
+      ...(query.to && { lt: zonedDayRange(query.to).end }),
+    };
 
     return this.prisma.appointment.findMany({
-      where: { businessId, ...employeeScope },
-      include: {
-        services: { include: { service: true } },
-        client: { select: { id: true, name: true, email: true, phone: true } },
-        employee: { include: { user: { select: { id: true, name: true } } } },
-        payment: true,
+      where: {
+        businessId,
+        ...employeeFilter,
+        ...((query.from || query.to) && { startTime }),
+        ...(query.status && { status: { in: query.status } }),
       },
+      include: BUSINESS_LIST_INCLUDE,
       orderBy: { startTime: 'asc' },
     });
+  }
+
+  // Todo lo que el panel necesita para pintar la agenda de uno o varios días
+  // en una sola llamada: horario de cada trabajador por día (el suyo o, si
+  // no tiene ese día, el del negocio — igual que getOpenHours), días
+  // bloqueados y las citas del rango.
+  async getAgenda(
+    businessId: string,
+    user: AuthUser,
+    query: GetAgendaQueryDto,
+  ) {
+    await this.ensureBusinessAccess(businessId, user);
+
+    const from = query.date ?? getZonedParts(new Date()).date;
+    const dayCount = query.days ?? 1;
+    const dates = Array.from({ length: dayCount }, (_, i) => addDays(from, i));
+    const to = dates[dates.length - 1];
+
+    const employeeScope = await this.getEmployeeScope(businessId, user);
+    const employeeId =
+      'employeeId' in employeeScope
+        ? employeeScope.employeeId
+        : query.employeeId;
+
+    const rangeStart = zonedDayRange(from).start;
+    const rangeEnd = zonedDayRange(to).end;
+
+    const [businessSchedules, closures, employees, appointments, timeOff] =
+      await Promise.all([
+        this.prisma.schedule.findMany({ where: { businessId } }),
+        this.prisma.businessClosure.findMany({
+          where: { businessId, date: { gte: from, lte: to } },
+        }),
+        this.prisma.employee.findMany({
+          where: { businessId, ...(employeeId && { id: employeeId }) },
+          select: {
+            id: true,
+            user: { select: { name: true, avatarUrl: true } },
+            schedules: {
+              select: { dayOfWeek: true, startTime: true, endTime: true },
+            },
+          },
+          orderBy: { user: { name: 'asc' } },
+        }),
+        this.prisma.appointment.findMany({
+          where: {
+            businessId,
+            ...(employeeId && { employeeId }),
+            startTime: { gte: rangeStart, lt: rangeEnd },
+          },
+          include: BUSINESS_LIST_INCLUDE,
+          orderBy: { startTime: 'asc' },
+        }),
+        this.prisma.employeeTimeOff.findMany({
+          where: {
+            employee: { businessId },
+            ...(employeeId && { employeeId }),
+            startTime: { lt: rangeEnd },
+            endTime: { gt: rangeStart },
+          },
+          select: {
+            id: true,
+            employeeId: true,
+            startTime: true,
+            endTime: true,
+            reason: true,
+          },
+          orderBy: { startTime: 'asc' },
+        }),
+      ]);
+
+    const closureByDate = new Map(closures.map((c) => [c.date, c] as const));
+
+    const days = dates.map((date) => {
+      const dayOfWeek = dayOfWeekOf(date);
+      const closure = closureByDate.get(date);
+      const business = businessSchedules.find((s) => s.dayOfWeek === dayOfWeek);
+      const businessHours = business
+        ? { openTime: business.openTime, closeTime: business.closeTime }
+        : null;
+
+      const employeeHours: Record<
+        string,
+        { openTime: string; closeTime: string } | null
+      > = {};
+      for (const employee of employees) {
+        const own = employee.schedules.find((s) => s.dayOfWeek === dayOfWeek);
+        employeeHours[employee.id] = closure
+          ? null
+          : own
+            ? { openTime: own.startTime, closeTime: own.endTime }
+            : businessHours;
+      }
+
+      return {
+        date,
+        dayOfWeek,
+        closed: !!closure,
+        closureReason: closure?.reason ?? null,
+        businessHours: closure ? null : businessHours,
+        employeeHours,
+      };
+    });
+
+    return {
+      from,
+      to,
+      days,
+      employees: employees.map((e) => ({
+        id: e.id,
+        name: e.user.name,
+        avatarUrl: e.user.avatarUrl,
+      })),
+      appointments,
+      timeOff,
+    };
   }
 
   // Estadísticas para el panel del negocio: ingresos por día, citas por
@@ -527,6 +888,122 @@ export class AppointmentsService {
     return this.applyTransition(appointment, 'CANCELLED');
   }
 
+  // El negocio (dueño o admin) mueve una cita activa a otra hora y/o a otro
+  // trabajador, con las mismas validaciones que una reserva nueva. La
+  // duración no cambia. Si cambia la hora, se avisa al cliente por email.
+  async reschedule(id: string, dto: RescheduleAppointmentDto, user: AuthUser) {
+    if (!dto.startTime && !dto.employeeId) {
+      throw new BadRequestException('Indica la nueva hora o el trabajador');
+    }
+
+    const appointment = await this.findOne(id, user);
+    if (user.role === 'EMPLOYEE' || this.isActingAsClient(appointment, user)) {
+      throw new ForbiddenException(
+        'Solo el negocio puede reprogramar esta cita',
+      );
+    }
+    if (!ACTIVE_STATUSES.includes(appointment.status)) {
+      throw new BadRequestException(
+        'Solo se pueden reprogramar citas pendientes o confirmadas',
+      );
+    }
+
+    const durationMs =
+      appointment.endTime.getTime() - appointment.startTime.getTime();
+    const startTime = dto.startTime
+      ? new Date(dto.startTime)
+      : appointment.startTime;
+    const endTime = new Date(startTime.getTime() + durationMs);
+    const timeChanged = startTime.getTime() !== appointment.startTime.getTime();
+
+    if (timeChanged && startTime.getTime() <= Date.now()) {
+      throw new BadRequestException(
+        'No puedes mover la cita a una hora pasada',
+      );
+    }
+
+    const local = getZonedParts(startTime);
+    if (
+      timeChanged &&
+      (await this.schedulesService.isClosed(appointment.businessId, local.date))
+    ) {
+      throw new BadRequestException('El negocio no atiende ese día');
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`appointments:${appointment.businessId}`}))`;
+
+      // Trabajador: el pedido, o mantener el actual; si no tenía (o el
+      // actual no puede a esa hora y no se pidió uno), se asigna otro libre.
+      let employeeId: string | null;
+      if (dto.employeeId || !appointment.employeeId) {
+        employeeId = await this.resolveEmployee(
+          appointment.businessId,
+          dto.employeeId,
+          startTime,
+          endTime,
+          tx,
+          appointment.id,
+        );
+      } else {
+        employeeId = appointment.employeeId;
+        const free = await this.schedulesService.isEmployeeFree(
+          employeeId,
+          startTime,
+          endTime,
+          tx,
+          appointment.id,
+        );
+        if (!free) {
+          throw new BadRequestException(
+            'El trabajador ya tiene otra cita o tiempo bloqueado en ese horario',
+          );
+        }
+      }
+
+      const hours = await this.schedulesService.getOpenHours(
+        appointment.businessId,
+        employeeId,
+        local.dayOfWeek,
+      );
+      if (
+        !hours ||
+        !this.schedulesService.isWithinHours(startTime, endTime, hours)
+      ) {
+        throw new BadRequestException(
+          'El horario seleccionado está fuera del horario de atención',
+        );
+      }
+
+      // Condicional al estado leído, igual que applyTransition.
+      const { count } = await tx.appointment.updateMany({
+        where: { id: appointment.id, status: appointment.status },
+        data: {
+          startTime,
+          endTime,
+          employeeId,
+          // Hora nueva: el recordatorio se debe volver a enviar.
+          ...(timeChanged && { notificationSent: false }),
+        },
+      });
+      if (count === 0) {
+        throw new ConflictException(
+          'La cita cambió de estado mientras tanto; recarga e inténtalo de nuevo',
+        );
+      }
+
+      return tx.appointment.findUniqueOrThrow({
+        where: { id: appointment.id },
+        include: FULL_APPOINTMENT_INCLUDE,
+      });
+    });
+
+    if (timeChanged) {
+      await this.notifyRescheduled(updated, appointment.startTime);
+    }
+    return updated;
+  }
+
   // El UPDATE es condicional al estado que se leyó: si otra petición lo
   // cambió en el medio (ej. el cliente cancela mientras el dueño confirma),
   // no se pisa y no se mandan notificaciones contradictorias.
@@ -557,7 +1034,7 @@ export class AppointmentsService {
 
   // Cliente dueño de la cita, o dueño/empleado del negocio, o admin.
   private async ensureAppointmentAccess(
-    appointment: { clientId: string; businessId: string },
+    appointment: { clientId: string | null; businessId: string },
     user: AuthUser,
   ) {
     if (user.role === 'ADMIN') return;
@@ -578,7 +1055,7 @@ export class AppointmentsService {
   // cancela una cita suya en otro negocio cumple las mismas reglas que un
   // cliente, pero no cuando cancela en su propio negocio.
   private isActingAsClient(
-    appointment: { clientId: string; business: { ownerId: string } },
+    appointment: { clientId: string | null; business: { ownerId: string } },
     user: AuthUser,
   ): boolean {
     if (user.role === 'CLIENT') return true;
@@ -591,13 +1068,17 @@ export class AppointmentsService {
 
   // NotificationsService nunca lanza en estos métodos: si un canal falla,
   // solo se loguea y la operación ya guardada en la base no se ve afectada.
-  private notifyBooked(
+  // Una cita sin cuenta (cliente agendado a mano) no notifica a nadie: no hay
+  // a quién escribirle y el negocio es quien la creó.
+  private async notifyBooked(
     appointment: NotifiableAppointment & {
       business: { owner: { email: string; name: string } };
     },
   ) {
-    return this.notifications.notifyAppointmentBooked({
-      ...this.notificationData(appointment),
+    const data = this.notificationData(appointment);
+    if (!data) return;
+    await this.notifications.notifyAppointmentBooked({
+      ...data,
       owner: {
         email: appointment.business.owner.email,
         name: appointment.business.owner.name,
@@ -605,17 +1086,29 @@ export class AppointmentsService {
     });
   }
 
-  private notifyStatus(
+  private async notifyStatus(
     appointment: NotifiableAppointment,
     status: 'CONFIRMED' | 'CANCELLED' | 'COMPLETED',
   ) {
-    return this.notifications.notifyAppointmentStatus(
-      this.notificationData(appointment),
-      status,
-    );
+    const data = this.notificationData(appointment);
+    if (data) await this.notifications.notifyAppointmentStatus(data, status);
+  }
+
+  private async notifyRescheduled(
+    appointment: NotifiableAppointment,
+    previousStart: Date,
+  ) {
+    const data = this.notificationData(appointment);
+    if (data) {
+      await this.notifications.notifyAppointmentRescheduled(
+        data,
+        previousStart,
+      );
+    }
   }
 
   private notificationData(appointment: NotifiableAppointment) {
+    if (!appointment.client) return null;
     return {
       client: appointment.client,
       businessName: appointment.business.name,

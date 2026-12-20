@@ -11,6 +11,10 @@ import { FindBusinessesQueryDto } from './dto/find-businesses-query.dto';
 import { Business, BusinessImage, Prisma } from '@prisma/client';
 import { AuthUser } from 'src/auth/types/auth-user.type';
 import { SupabaseStorageService } from 'src/storage/supabase-storage.service';
+import {
+  isBusinessOperational,
+  operationalBusinessWhere,
+} from './business-visibility';
 
 const IMAGES_ORDER = { images: { orderBy: { position: 'asc' as const } } };
 
@@ -65,10 +69,11 @@ export class BusinessService {
       where: { id },
       include: IMAGES_ORDER,
     });
-    // Un negocio suspendido solo lo puede ver su dueño o un admin, no el público.
+    // Un negocio no operativo (suspendido, sin aprobar o vencido) solo lo
+    // puede ver su dueño o un admin, no el público.
     if (
       !business ||
-      (!business.isActive &&
+      (!isBusinessOperational(business) &&
         user?.role !== 'ADMIN' &&
         business.ownerId !== user?.id)
     ) {
@@ -76,6 +81,39 @@ export class BusinessService {
     }
     const [withRating] = await this.attachRatings([business]);
     return withRating;
+  }
+
+  // Negocio del usuario actual (dueño, o trabajador de ese negocio). Se
+  // devuelve aunque no sea operativo, con `isOperational` para que el panel
+  // avise si está pendiente de aprobación o vencido.
+  async findMine(user: AuthUser) {
+    let business: (Business & { images: BusinessImage[] }) | null = null;
+    let employeeId: string | null = null;
+
+    if (user.role === 'EMPLOYEE') {
+      const employee = await this.prisma.employee.findUnique({
+        where: { userId: user.id },
+        include: { business: { include: IMAGES_ORDER } },
+      });
+      business = employee?.business ?? null;
+      employeeId = employee?.id ?? null;
+    } else {
+      business = await this.prisma.business.findUnique({
+        where: { ownerId: user.id },
+        include: IMAGES_ORDER,
+      });
+    }
+
+    if (!business) return { business: null, employeeId };
+
+    const [withRating] = await this.attachRatings([business]);
+    return {
+      business: {
+        ...withRating,
+        isOperational: isBusinessOperational(business),
+      },
+      employeeId,
+    };
   }
 
   async update(
@@ -101,16 +139,15 @@ export class BusinessService {
   async findAll(query: FindBusinessesQueryDto, user?: AuthUser) {
     const { search, category, ownerId, page = 1, limit = 10 } = query;
 
-    // El listado público no debe mostrar negocios suspendidos. Excepciones:
-    // un admin (para poder reactivarlos) y un dueño consultando su propio
-    // negocio (para que sepa que está suspendido, en vez de ver "no existe").
+    // El listado público solo muestra negocios operativos (activos, aprobados
+    // y con vigencia). Excepciones: un admin y un dueño consultando su propio
+    // negocio (para que sepa que está pendiente/vencido, en vez de "no existe").
     const isOwnerLookingAtSelf =
       user?.role === 'BUSINESS_OWNER' && ownerId === user.id;
-    const isActive =
-      user?.role === 'ADMIN' || isOwnerLookingAtSelf ? undefined : true;
+    const onlyOperational = !(user?.role === 'ADMIN' || isOwnerLookingAtSelf);
 
     const where: Prisma.BusinessWhereInput = {
-      ...(isActive !== undefined && { isActive }),
+      ...(onlyOperational && operationalBusinessWhere()),
       ...(category && { category }),
       ...(ownerId && { ownerId }),
       ...(search && {
@@ -147,6 +184,7 @@ export class BusinessService {
   // da la ubicación) y negocios mejor puntuados (con al menos una reseña).
   async getRecommendations(lat?: number, lng?: number) {
     const businesses = await this.prisma.business.findMany({
+      where: operationalBusinessWhere(),
       include: IMAGES_ORDER,
     });
     const withRatings = await this.attachRatings(businesses);

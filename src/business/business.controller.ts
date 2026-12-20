@@ -53,6 +53,15 @@ export class BusinessController {
     return this.businessService.getRecommendations(query.lat, query.lng);
   }
 
+  // El negocio del usuario actual: el propio (dueño) o donde trabaja
+  // (trabajador). Lo usa el panel para saber qué agenda mostrar.
+  @Get('mine')
+  @UseGuards(RolesGuard)
+  @Roles('BUSINESS_OWNER', 'EMPLOYEE')
+  findMine(@GetUser() user: AuthUser) {
+    return this.businessService.findMine(user);
+  }
+
   @Public()
   @Get(':id')
   findOne(@Param('id') id: string, @GetUser() user?: AuthUser) {

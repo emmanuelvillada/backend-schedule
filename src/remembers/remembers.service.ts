@@ -67,6 +67,11 @@ export class RemembersService {
 
     let sent = 0;
     for (const appointment of candidates) {
+      // El filtro `client: { isActive: true }` ya excluye citas sin cuenta
+      // (agendadas a mano por el negocio); esto solo lo hace explícito.
+      const client = appointment.client;
+      if (!client) continue;
+
       // "Reclamo" atómico: si hay varias instancias, solo una gana.
       const { count } = await this.prisma.appointment.updateMany({
         where: {
@@ -81,10 +86,10 @@ export class RemembersService {
       try {
         await this.notifications.sendAppointmentReminder({
           client: {
-            name: appointment.client.name || 'cliente',
-            email: appointment.client.email,
-            phone: appointment.client.phone,
-            whatsappOptIn: appointment.client.whatsappOptIn,
+            name: client.name || 'cliente',
+            email: client.email,
+            phone: client.phone,
+            whatsappOptIn: client.whatsappOptIn,
           },
           businessName: appointment.business.name,
           employeeName: appointment.employee?.user.name,

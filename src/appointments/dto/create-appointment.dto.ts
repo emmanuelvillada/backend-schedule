@@ -2,8 +2,12 @@ import {
   ArrayNotEmpty,
   IsArray,
   IsDateString,
+  IsEmail,
   IsOptional,
   IsString,
+  Matches,
+  MaxLength,
+  MinLength,
 } from 'class-validator';
 
 export class CreateAppointmentDto {
@@ -15,11 +19,31 @@ export class CreateAppointmentDto {
   @IsString()
   businessId: string;
 
-  // Solo lo usan dueños/admins para reservar a nombre de otro cliente.
-  // Para un CLIENT se ignora y se usa su propio id.
+  // Los campos de cliente los usan solo el dueño (en su negocio) y el admin
+  // para agendar a nombre de otra persona. Para un CLIENT se ignoran.
+  // Prioridad: clientId > clientEmail (si tiene cuenta) > guestName/guestPhone.
   @IsOptional()
   @IsString()
   clientId?: string;
+
+  // Si el cliente ya tiene cuenta con ese correo, la cita queda en su cuenta
+  // (la ve y recibe los avisos). Si no, se usa guestName/guestPhone.
+  @IsOptional()
+  @IsEmail()
+  clientEmail?: string;
+
+  // Cliente sin cuenta que llegó o llamó.
+  @IsOptional()
+  @IsString()
+  @MinLength(2)
+  @MaxLength(100)
+  guestName?: string;
+
+  @IsOptional()
+  @Matches(/^\+?[\d\s-]{7,20}$/, {
+    message: 'guestPhone no es un teléfono válido',
+  })
+  guestPhone?: string;
 
   @IsOptional()
   @IsString()

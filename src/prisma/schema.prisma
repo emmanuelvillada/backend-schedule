@@ -27,6 +27,8 @@ model User {
   passwordResetTokens     PasswordResetToken[]
   emailVerificationTokens EmailVerificationToken[]
   reviews                 Review[]                  @relation("ClientReviews")
+  conversations           Conversation[]            @relation("ClientConversations")
+  sentMessages            Message[]                 @relation("SentMessages")
 }
 
 model EmailVerificationToken {
@@ -52,6 +54,14 @@ model Business {
   latitude     Float?
   longitude    Float?
   isActive     Boolean          @default(true)
+  // Alta manual por el admin: un negocio nuevo queda PENDING (el dueño puede
+  // completar su información, pero no aparece al público ni recibe reservas)
+  // hasta que el admin lo aprueba. Ver src/business/business-visibility.ts.
+  approvalStatus     BusinessApprovalStatus @default(PENDING)
+  approvedAt         DateTime?
+  rejectionReason    String?
+  // Fin de la vigencia (prueba o mes pagado). Vencido = deja de operar.
+  subscriptionEndsAt DateTime?
   createdAt    DateTime         @default(now())
   appointments Appointment[]
   owner        User             @relation("OwnerBusinesses", fields: [ownerId], references: [id])
@@ -61,6 +71,7 @@ model Business {
   reviews      Review[]
   images       BusinessImage[]
   closures     BusinessClosure[]
+  conversations Conversation[]
 }
 
 // Días puntuales (no recurrentes) donde el negocio no atiende: festivos,
@@ -119,6 +130,7 @@ model Employee {
   business     Business           @relation(fields: [businessId], references: [id])
   user         User               @relation(fields: [userId], references: [id])
   schedules    EmployeeSchedule[]
+  timeOff      EmployeeTimeOff[]
   services     Service[]          @relation("EmployeeToService")
 }
 
@@ -131,6 +143,20 @@ model EmployeeSchedule {
   employee   Employee @relation(fields: [employeeId], references: [id])
 }
 
+// Tiempo bloqueado de un trabajador (almuerzo, permiso, vacaciones): no se
+// le ofrecen turnos ni se le asignan citas en ese rango. Instantes UTC reales.
+model EmployeeTimeOff {
+  id         String   @id @default(uuid())
+  employeeId String
+  startTime  DateTime
+  endTime    DateTime
+  reason     String?
+  createdAt  DateTime @default(now())
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, startTime])
+}
+
 model Appointment {
   id         String               @id @default(uuid())
   startTime  DateTime
@@ -138,13 +164,17 @@ model Appointment {
   status     AppointmentStatus    @default(PENDING)
   notes      String?
   businessId String
-  clientId   String
+  // null = cliente sin cuenta que el negocio agendó a mano (llegó o llamó):
+  // en ese caso se guardan su nombre y teléfono en guestName/guestPhone.
+  clientId   String?
+  guestName  String?
+  guestPhone String?
   employeeId String?
   createdAt  DateTime             @default(now())
   updatedAt  DateTime             @updatedAt
   notificationSent Boolean  @default(false)
   business   Business             @relation(fields: [businessId], references: [id])
-  client     User                 @relation("ClientAppointments", fields: [clientId], references: [id])
+  client     User?                @relation("ClientAppointments", fields: [clientId], references: [id])
   employee   Employee?            @relation(fields: [employeeId], references: [id])
   services   AppointmentService[]
   review     Review?
@@ -219,6 +249,59 @@ enum BusinessCategory {
   MECANICA
   BELLEZA
   OTRO
+}
+
+// ─── Chat cliente ↔ negocio ──────────────────────────────────────────
+// Un hilo por (negocio, cliente). Del lado del negocio lo ven y responden el
+// dueño y sus trabajadores, con un estado de lectura compartido.
+model Conversation {
+  id                   String    @id @default(uuid())
+  businessId           String
+  clientId             String
+  createdAt            DateTime  @default(now())
+  lastMessageAt        DateTime  @default(now())
+  // Último mensaje de cada lado (para saber qué está sin leer).
+  lastClientMessageAt   DateTime?
+  lastBusinessMessageAt DateTime?
+  clientLastReadAt     DateTime?
+  businessLastReadAt   DateTime?
+  // Último aviso (correo/WhatsApp) de mensajes sin leer, para no repetirlo
+  // hasta que el destinatario lea.
+  clientNotifiedAt     DateTime?
+  businessNotifiedAt   DateTime?
+  business             Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  client               User      @relation("ClientConversations", fields: [clientId], references: [id], onDelete: Cascade)
+  messages             Message[]
+
+  @@unique([businessId, clientId])
+  @@index([businessId, lastMessageAt])
+  @@index([clientId, lastMessageAt])
+}
+
+enum MessageSide {
+  CLIENT
+  BUSINESS
+}
+
+model Message {
+  id             String       @id @default(uuid())
+  conversationId String
+  // null si se eliminó la cuenta de quien lo envió (ej. un trabajador que ya
+  // no está): el mensaje se conserva en el historial.
+  senderId       String?
+  side           MessageSide
+  body           String
+  createdAt      DateTime     @default(now())
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender         User?        @relation("SentMessages", fields: [senderId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId, createdAt])
+}
+
+enum BusinessApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
 }
 
 enum AppointmentStatus {

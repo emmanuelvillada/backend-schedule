@@ -266,7 +266,8 @@ export class PaymentsService {
         employee: { select: { user: { select: { name: true } } } },
       },
     });
-    if (!appointment) return;
+    // Sin cliente con cuenta (cita agendada a mano) no hay a quién avisar.
+    if (!appointment?.client) return;
 
     // NotificationsService nunca lanza en este método (email + WhatsApp).
     await this.notifications.notifyAppointmentStatus(
