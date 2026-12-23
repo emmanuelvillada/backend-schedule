@@ -9,6 +9,7 @@ import { Prisma } from '@prisma/client';
 import { AuthService } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { MailService } from '../mail/mail.service';
+import { BillingService } from '../billing/billing.service';
 import { BusinessInfoDto } from './dto/business-info.dto';
 
 describe('AuthService', () => {
@@ -54,6 +55,12 @@ describe('AuthService', () => {
         { provide: PrismaService, useValue: prisma },
         { provide: JwtService, useValue: jwt },
         { provide: MailService, useValue: {} },
+        {
+          provide: BillingService,
+          useValue: {
+            notifyNewBusiness: jest.fn().mockResolvedValue(undefined),
+          },
+        },
       ],
     }).compile();
 

@@ -2,6 +2,17 @@ import { BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AdminService } from './admin.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { BillingService } from '../billing/billing.service';
+
+const billing = {
+  contactPhone: jest.fn(() => null),
+  settings: jest.fn(() => ({
+    monthlyPrice: null,
+    paymentInstructions: null,
+    contactWhatsapp: null,
+    graceDays: 3,
+  })),
+};
 
 describe('AdminService (aprobación y vigencia de negocios)', () => {
   const NOW = new Date('2026-12-18T15:00:00Z');
@@ -14,6 +25,7 @@ describe('AdminService (aprobación y vigencia de negocios)', () => {
     new AdminService(
       prisma as unknown as PrismaService,
       { get: (key: string) => config[key] } as unknown as ConfigService,
+      billing as unknown as BillingService,
     );
 
   const mockBusiness = (data: Record<string, unknown>) =>
@@ -144,6 +156,7 @@ describe('AdminService (aprobación y vigencia de negocios)', () => {
       approvalStatus: 'REJECTED',
       rejectionReason: 'Datos falsos',
       subscriptionEndsAt: null,
+      subscriptionReminderStage: null,
     });
     expect(result.isOperational).toBe(false);
   });

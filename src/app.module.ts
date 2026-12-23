@@ -62,6 +62,16 @@ import { ChatModule } from './chat/chat.module';
           .pattern(/^\d{1,3}$/)
           .default('57'),
         REMINDER_HOURS_BEFORE: Joi.number().positive().default(24),
+        // Cobro manual de planes (ver src/billing/billing.service.ts).
+        BUSINESS_TRIAL_DAYS: Joi.number().integer().positive().default(30),
+        BUSINESS_GRACE_DAYS: Joi.number().integer().min(0).default(3),
+        BILLING_MONTHLY_PRICE: Joi.number()
+          .integer()
+          .min(0)
+          .empty('')
+          .optional(),
+        BILLING_PAYMENT_INSTRUCTIONS: Joi.string().optional().allow(''),
+        BILLING_WHATSAPP: Joi.string().optional().allow(''),
         CLIENT_CANCEL_MIN_HOURS: Joi.number().min(0).default(0),
         // Topes de reservas por cliente (0 = sin tope).
         MAX_ACTIVE_BOOKINGS_PER_BUSINESS: Joi.number()

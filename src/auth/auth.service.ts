@@ -17,6 +17,7 @@ import { BusinessInfoDto } from './dto/business-info.dto';
 import { LoginDto } from './dto/login.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { MailService } from 'src/mail/mail.service';
+import { BillingService } from 'src/billing/billing.service';
 import { GoogleProfile } from './google.strategy';
 
 const SALT_ROUNDS = 10;
@@ -31,6 +32,7 @@ export class AuthService {
     private prisma: PrismaService,
     private jwtService: JwtService,
     private mailService: MailService,
+    private billing: BillingService,
   ) {}
 
   async register(dto: RegisterDto) {
@@ -42,6 +44,7 @@ export class AuthService {
 
     const hashedPassword = await bcrypt.hash(dto.password, SALT_ROUNDS);
 
+    let newBusinessId: string | null = null;
     const user = await this.prisma.$transaction(async (tx) => {
       const newUser = await tx.user.create({
         data: {
@@ -53,13 +56,17 @@ export class AuthService {
       });
 
       if (dto.role === 'BUSINESS_OWNER' && dto.business) {
-        await tx.business.create({
+        const business = await tx.business.create({
           data: this.businessData(dto.business, newUser.id),
         });
+        newBusinessId = business.id;
       }
 
       return newUser;
     });
+
+    // Aviso al admin para que revise y apruebe (no bloquea ni lanza).
+    if (newBusinessId) void this.billing.notifyNewBusiness(newBusinessId);
 
     // No verificar el correo no debe impedir que la cuenta quede creada; si
     // el envío falla, el usuario puede reenviarlo después.
@@ -81,6 +88,7 @@ export class AuthService {
    * empleado pertenece a otro negocio y el admin no administra negocios propios.
    */
   async becomeBusinessOwner(userId: string, dto: BusinessInfoDto) {
+    let newBusinessId: string | null = null;
     const user = await this.prisma.$transaction(async (tx) => {
       const current = await tx.user.findUnique({
         where: { id: userId },
@@ -99,7 +107,10 @@ export class AuthService {
       }
 
       try {
-        await tx.business.create({ data: this.businessData(dto, userId) });
+        const business = await tx.business.create({
+          data: this.businessData(dto, userId),
+        });
+        newBusinessId = business.id;
       } catch (error) {
         // ownerId es único: dos peticiones simultáneas no crean dos negocios.
         if (
@@ -116,6 +127,8 @@ export class AuthService {
         data: { role: 'BUSINESS_OWNER' },
       });
     });
+
+    if (newBusinessId) void this.billing.notifyNewBusiness(newBusinessId);
 
     return this.signToken(user.id, user.email, user.role);
   }

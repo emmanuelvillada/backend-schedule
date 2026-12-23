@@ -20,6 +20,37 @@ export interface ReminderEmailData {
   businessName?: string;
 }
 
+export interface NewBusinessAlert {
+  businessName: string;
+  ownerName: string;
+  ownerEmail: string;
+  phone?: string | null;
+}
+
+export interface SubscriptionReminderData {
+  businessName: string;
+  /** 7, 3, 1 = días antes · 0 = venció (gracia) · -1 = dejó de ser visible */
+  stage: number;
+  endsAt: Date;
+  graceEndsAt: Date;
+  monthlyPrice: number | null;
+  paymentInstructions: string | null;
+  contactWhatsapp: string | null;
+}
+
+export interface BillingDigestItem {
+  businessName: string;
+  stage: number;
+  endsAt: Date;
+}
+
+const formatCop = (amount: number) =>
+  new Intl.NumberFormat('es-CO', {
+    style: 'currency',
+    currency: 'COP',
+    maximumFractionDigits: 0,
+  }).format(amount);
+
 // Escapa caracteres especiales de HTML para evitar HTML/Script injection
 // cuando interpolamos datos del usuario dentro de las plantillas.
 function escapeHtml(value: string): string {
@@ -340,7 +371,150 @@ export class MailService {
     });
   }
 
+  // ─── Cobro de planes (manual, por WhatsApp) ───────────────────────
+
+  async sendNewBusinessAdminEmail(
+    email: string,
+    adminName: string,
+    data: NewBusinessAlert,
+  ) {
+    const url = `${this.siteUrl()}/admin`;
+    const contact = [data.ownerEmail, data.phone].filter(Boolean).join(' · ');
+    return this.sendEmail({
+      to: email,
+      subject: `Nuevo negocio por revisar: ${data.businessName}`,
+      html: this.buildLayout(`
+        <h2>Hola ${escapeHtml(adminName)}</h2>
+        <p><strong>${escapeHtml(data.businessName)}</strong> se registró y está esperando tu aprobación.</p>
+        <p>Dueño: ${escapeHtml(data.ownerName)} (${escapeHtml(contact)})</p>
+        <p><a href="${url}">Revisar en el panel de administración</a></p>
+      `),
+      text: `Hola ${adminName}. ${data.businessName} se registró y espera tu aprobación. Dueño: ${data.ownerName} (${contact}). Revísalo en ${url}`,
+    });
+  }
+
+  async sendSubscriptionReminderEmail(
+    email: string,
+    ownerName: string,
+    data: SubscriptionReminderData,
+  ) {
+    const business = data.businessName;
+    const endLabel = this.formatDayEs(data.endsAt);
+    const graceLabel = this.formatDayEs(data.graceEndsAt);
+
+    let subject: string;
+    let intro: string;
+    switch (data.stage) {
+      case 7:
+      case 3:
+        subject = `Tu plan de ${business} vence pronto`;
+        intro = `El plan de <strong>${escapeHtml(business)}</strong> vence el ${endLabel}.`;
+        break;
+      case 1:
+        subject = `Tu plan de ${business} vence mañana`;
+        intro = `El plan de <strong>${escapeHtml(business)}</strong> vence el ${endLabel}. Renuévalo para no dejar de recibir reservas.`;
+        break;
+      case 0:
+        subject = `Tu plan de ${business} venció`;
+        intro = `El plan de <strong>${escapeHtml(business)}</strong> venció el ${endLabel}. Tu negocio seguirá visible hasta el ${graceLabel}; después dejará de aparecer a los clientes.`;
+        break;
+      default:
+        subject = `${business} ya no está visible para tus clientes`;
+        intro = `Como el plan de <strong>${escapeHtml(business)}</strong> no se renovó, tu negocio dejó de aparecer a los clientes. Tu información y tus citas siguen guardadas: al renovar vuelve a aparecer de inmediato.`;
+    }
+
+    const lines: string[] = [];
+    if (data.monthlyPrice) {
+      lines.push(
+        `<p>Valor del mes: <strong>${formatCop(data.monthlyPrice)}</strong></p>`,
+      );
+    }
+    if (data.paymentInstructions) {
+      lines.push(
+        `<p><strong>Cómo pagar:</strong><br>${escapeHtml(data.paymentInstructions).replace(/\n/g, '<br>')}</p>`,
+      );
+    }
+    if (data.contactWhatsapp) {
+      const text = encodeURIComponent(
+        `Hola, envío el comprobante de pago del plan de ${business}.`,
+      );
+      lines.push(
+        `<p><a href="https://wa.me/${data.contactWhatsapp}?text=${text}">Enviar el comprobante por WhatsApp</a></p>`,
+      );
+    } else {
+      lines.push('<p>Responde a este correo con tu comprobante de pago.</p>');
+    }
+
+    const plain = (html: string) =>
+      html
+        .replace(/<br>/g, '\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#039;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>');
+
+    return this.sendEmail({
+      to: email,
+      subject,
+      html: this.buildLayout(`
+        <h2>Hola ${escapeHtml(ownerName)}</h2>
+        <p>${intro}</p>
+        ${lines.join('\n')}
+      `),
+      text: plain(
+        [`Hola ${ownerName}.`, intro, ...lines].join('\n\n') +
+          (data.contactWhatsapp
+            ? `\nWhatsApp: https://wa.me/${data.contactWhatsapp}`
+            : ''),
+      ),
+    });
+  }
+
+  async sendBillingDigestEmail(
+    email: string,
+    adminName: string,
+    items: BillingDigestItem[],
+  ) {
+    const describe = (item: BillingDigestItem) => {
+      const day = this.formatDayEs(item.endsAt);
+      if (item.stage > 0) return `vence el ${day}`;
+      if (item.stage === 0) return `venció el ${day} (en días de gracia)`;
+      return `venció el ${day} y ya no está visible`;
+    };
+    const url = `${this.siteUrl()}/admin`;
+
+    return this.sendEmail({
+      to: email,
+      subject: `Cobros: ${items.length} negocio${items.length === 1 ? '' : 's'} por renovar`,
+      html: this.buildLayout(`
+        <h2>Hola ${escapeHtml(adminName)}</h2>
+        <p>Hoy les recordamos el pago a estos negocios:</p>
+        <ul>
+          ${items.map((i) => `<li><strong>${escapeHtml(i.businessName)}</strong>: ${describe(i)}</li>`).join('')}
+        </ul>
+        <p><a href="${url}">Escribirles por WhatsApp desde el panel</a></p>
+      `),
+      text: `Hola ${adminName}. Negocios por renovar:\n${items
+        .map((i) => `- ${i.businessName}: ${describe(i)}`)
+        .join('\n')}\n\nPanel: ${url}`,
+    });
+  }
+
   //utils
+
+  private siteUrl(): string {
+    return this.frontendUrl.split(',')[0]?.trim() ?? '';
+  }
+
+  // Solo el día ("viernes, 25 de diciembre de 2026"), hora de Colombia.
+  private formatDayEs(date: Date): string {
+    return new Intl.DateTimeFormat('es-CO', {
+      dateStyle: 'full',
+      timeZone: 'America/Bogota',
+    }).format(date);
+  }
 
   private formatDateEs(date: Date): string {
     return new Intl.DateTimeFormat('es-CO', {
