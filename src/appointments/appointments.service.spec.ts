@@ -155,10 +155,10 @@ describe('AppointmentsService.create', () => {
     );
   });
 
-  it('rechaza reservas (incluso del dueño) en un negocio con vigencia vencida', async () => {
+  it('rechaza reservas (incluso del dueño) en un negocio vencido y sin días de gracia', async () => {
     prisma.business.findUnique.mockResolvedValue({
       ...operational,
-      subscriptionEndsAt: new Date('2026-11-29T00:00:00Z'),
+      subscriptionEndsAt: new Date('2026-11-20T00:00:00Z'), // venció hace 10 días
       ownerId: 'o1',
     });
     await expect(

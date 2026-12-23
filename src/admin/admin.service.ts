@@ -7,11 +7,14 @@ import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { AuthUser } from 'src/auth/types/auth-user.type';
-import { zonedDayRange } from 'src/common/utils/date';
+import { BUSINESS_TIME_ZONE, zonedDayRange } from 'src/common/utils/date';
 import {
   BusinessAccessFields,
   isBusinessOperational,
+  subscriptionStatus,
 } from 'src/business/business-visibility';
+import { BillingService } from 'src/billing/billing.service';
+import { RecordPaymentDto } from './dto/record-payment.dto';
 import {
   FindAdminBusinessesQueryDto,
   SubscriptionFilter,
@@ -52,20 +55,48 @@ function subscriptionRange(
 }
 
 // Datos derivados para que el panel no tenga que calcularlos: si el negocio
-// está visible al público y cuántos días de vigencia le quedan.
+// está visible al público, cuántos días de vigencia le quedan y si está en
+// los días de gracia después de vencer.
 function withAccessInfo<T extends BusinessAccessFields>(
   business: T,
   now: Date,
 ) {
-  const endsAt = business.subscriptionEndsAt;
   return {
     ...business,
     isOperational: isBusinessOperational(business, now),
-    daysLeft: endsAt
-      ? Math.max(0, Math.ceil((endsAt.getTime() - now.getTime()) / DAY_MS))
-      : null,
+    ...subscriptionStatus(business.subscriptionEndsAt, now),
   };
 }
+
+/** "2026-12" del mes actual, hora Colombia. */
+function currentMonth(now: Date) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: BUSINESS_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+  })
+    .format(now)
+    .slice(0, 7);
+}
+
+function nextMonth(month: string) {
+  const [y, m] = month.split('-').map(Number);
+  return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`;
+}
+
+const PAYMENT_SELECT = {
+  id: true,
+  businessId: true,
+  amount: true,
+  method: true,
+  reference: true,
+  notes: true,
+  daysAdded: true,
+  periodStart: true,
+  periodEnd: true,
+  createdAt: true,
+  recordedBy: { select: { id: true, name: true } },
+} satisfies Prisma.SubscriptionPaymentSelect;
 
 @Injectable()
 export class AdminService {
@@ -74,6 +105,7 @@ export class AdminService {
   constructor(
     private readonly prisma: PrismaService,
     config: ConfigService,
+    private readonly billing: BillingService,
   ) {
     const days = Number(
       config.get('BUSINESS_TRIAL_DAYS') ?? DEFAULT_TRIAL_DAYS,
@@ -105,23 +137,163 @@ export class AdminService {
       }),
     };
 
+    // Para cobrar, primero los que vencen antes.
+    const orderBy: Prisma.BusinessOrderByWithRelationInput =
+      subscription === 'expiring' || subscription === 'expired'
+        ? { subscriptionEndsAt: 'asc' }
+        : { createdAt: 'desc' };
+
     const [data, total] = await this.prisma.$transaction([
       this.prisma.business.findMany({
         where,
         skip: (page - 1) * limit,
         take: limit,
-        orderBy: { createdAt: 'desc' },
+        orderBy,
         include: {
-          owner: { select: { id: true, name: true, email: true } },
+          owner: { select: { id: true, name: true, email: true, phone: true } },
+          subscriptionPayments: {
+            select: { amount: true, method: true, createdAt: true },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
         },
       }),
       this.prisma.business.count({ where }),
     ]);
 
     return {
-      data: data.map((business) => withAccessInfo(business, now)),
+      data: data.map(({ subscriptionPayments, ...business }) => ({
+        ...withAccessInfo(business, now),
+        lastPayment: subscriptionPayments[0] ?? null,
+        // Para el botón "Escribir por WhatsApp" (dueño, o el del negocio).
+        whatsappPhone: this.billing.contactPhone(
+          business.owner.phone,
+          business.phone,
+        ),
+      })),
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
+  }
+
+  /** Valor, instrucciones de pago y días de gracia (para armar mensajes). */
+  billingSettings() {
+    return this.billing.settings();
+  }
+
+  // ─── Pagos manuales ──────────────────────────────────────────────
+
+  // Registra un pago recibido (comprobante por WhatsApp) y extiende la
+  // vigencia: desde el vencimiento actual, o desde hoy si ya venció.
+  async recordPayment(id: string, dto: RecordPaymentDto, admin: AuthUser) {
+    const days = dto.days ?? 30;
+    const now = new Date();
+
+    return this.prisma.$transaction(async (tx) => {
+      const business = await tx.business.findUnique({ where: { id } });
+      if (!business) throw new NotFoundException('Negocio no encontrado');
+      if (business.approvalStatus !== 'APPROVED') {
+        throw new BadRequestException(
+          'Primero aprueba el negocio para registrarle pagos',
+        );
+      }
+
+      const current = business.subscriptionEndsAt;
+      const periodStart = current && current > now ? current : now;
+      const periodEnd = plusDays(periodStart, days);
+
+      const payment = await tx.subscriptionPayment.create({
+        data: {
+          businessId: id,
+          amount: dto.amount,
+          method: dto.method,
+          reference: dto.reference,
+          notes: dto.notes,
+          daysAdded: days,
+          periodStart,
+          periodEnd,
+          recordedById: admin.id,
+        },
+        select: PAYMENT_SELECT,
+      });
+      const updated = await tx.business.update({
+        where: { id },
+        data: {
+          subscriptionEndsAt: periodEnd,
+          subscriptionReminderStage: null,
+        },
+      });
+
+      return { payment, business: withAccessInfo(updated, now) };
+    });
+  }
+
+  async listBusinessPayments(id: string) {
+    await this.findBusinessOrFail(id);
+    return this.prisma.subscriptionPayment.findMany({
+      where: { businessId: id },
+      select: PAYMENT_SELECT,
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  // Anula un pago registrado por error: lo borra y descuenta los días que
+  // había sumado (sin dejar la vigencia antes del inicio de ese periodo).
+  async voidPayment(paymentId: string) {
+    const now = new Date();
+    return this.prisma.$transaction(async (tx) => {
+      const payment = await tx.subscriptionPayment.findUnique({
+        where: { id: paymentId },
+        include: { business: true },
+      });
+      if (!payment) throw new NotFoundException('Pago no encontrado');
+
+      const current = payment.business.subscriptionEndsAt;
+      const reverted = current
+        ? new Date(
+            Math.max(
+              current.getTime() - payment.daysAdded * DAY_MS,
+              payment.periodStart.getTime(),
+            ),
+          )
+        : null;
+
+      await tx.subscriptionPayment.delete({ where: { id: paymentId } });
+      const updated = await tx.business.update({
+        where: { id: payment.businessId },
+        data: { subscriptionEndsAt: reverted, subscriptionReminderStage: null },
+      });
+      return { business: withAccessInfo(updated, now) };
+    });
+  }
+
+  // Lo cobrado en un mes (hora Colombia), para llevar las cuentas.
+  async paymentsSummary(month?: string) {
+    const target = month ?? currentMonth(new Date());
+    const from = zonedDayRange(`${target}-01`).start;
+    const to = zonedDayRange(`${nextMonth(target)}-01`).start;
+
+    const payments = await this.prisma.subscriptionPayment.findMany({
+      where: { createdAt: { gte: from, lt: to } },
+      select: { ...PAYMENT_SELECT, business: { select: { name: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    return {
+      month: target,
+      total: payments.reduce((sum, p) => sum + p.amount, 0),
+      count: payments.length,
+      payments,
+    };
+  }
+
+  // El admin le escribió al negocio por WhatsApp para cobrarle.
+  async markBillingContact(id: string) {
+    await this.findBusinessOrFail(id);
+    const updated = await this.prisma.business.update({
+      where: { id },
+      data: { lastBillingContactAt: new Date() },
+      select: { id: true, lastBillingContactAt: true },
+    });
+    return updated;
   }
 
   async setBusinessActive(id: string, isActive: boolean) {
@@ -147,6 +319,7 @@ export class AdminService {
         approvedAt: now,
         rejectionReason: null,
         subscriptionEndsAt: plusDays(now, days ?? this.trialDays),
+        subscriptionReminderStage: null,
       },
     });
     return withAccessInfo(updated, now);
@@ -160,6 +333,7 @@ export class AdminService {
         approvalStatus: 'REJECTED',
         rejectionReason: reason?.trim() || null,
         subscriptionEndsAt: null,
+        subscriptionReminderStage: null,
       },
     });
     return withAccessInfo(updated, new Date());
@@ -195,7 +369,8 @@ export class AdminService {
 
     const updated = await this.prisma.business.update({
       where: { id },
-      data: { subscriptionEndsAt },
+      // Nueva vigencia: los recordatorios empiezan de nuevo.
+      data: { subscriptionEndsAt, subscriptionReminderStage: null },
     });
     return withAccessInfo(updated, now);
   }

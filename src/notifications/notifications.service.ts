@@ -1,5 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { MailService } from '../mail/mail.service';
+import {
+  MailService,
+  type BillingDigestItem,
+  type NewBusinessAlert,
+  type SubscriptionReminderData,
+} from '../mail/mail.service';
 import {
   WhatsappService,
   type WhatsappStatus,
@@ -158,6 +163,43 @@ export class NotificationsService {
           ),
         ),
     ]);
+  }
+
+  // ─── Cobro de planes (solo correo; el WhatsApp lo envía el admin a mano) ──
+
+  async notifyAdminsNewBusiness(
+    admins: { name: string; email: string }[],
+    data: NewBusinessAlert,
+  ): Promise<void> {
+    await Promise.all(
+      admins.map((admin) =>
+        this.safe('aviso de negocio nuevo', () =>
+          this.mail.sendNewBusinessAdminEmail(admin.email, admin.name, data),
+        ),
+      ),
+    );
+  }
+
+  async notifySubscriptionReminder(
+    owner: NotificationRecipient,
+    data: SubscriptionReminderData,
+  ): Promise<void> {
+    await this.safe('recordatorio de vencimiento', () =>
+      this.mail.sendSubscriptionReminderEmail(owner.email, owner.name, data),
+    );
+  }
+
+  async notifyAdminsBillingDigest(
+    admins: { name: string; email: string }[],
+    items: BillingDigestItem[],
+  ): Promise<void> {
+    await Promise.all(
+      admins.map((admin) =>
+        this.safe('resumen de cobros', () =>
+          this.mail.sendBillingDigestEmail(admin.email, admin.name, items),
+        ),
+      ),
+    );
   }
 
   private wantsWhatsapp(

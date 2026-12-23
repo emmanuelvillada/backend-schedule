@@ -3,7 +3,9 @@
 // package.json y test/jest-e2e.json): los crons no se registran ni corren.
 import { Module } from '@nestjs/common';
 
-export const Cron = (): MethodDecorator => () => undefined;
+// Acepta los mismos argumentos que el decorador real (expresión, opciones).
+export const Cron: (...args: unknown[]) => MethodDecorator = () => () =>
+  undefined;
 
 export enum CronExpression {
   EVERY_MINUTE = '0 * * * * *',

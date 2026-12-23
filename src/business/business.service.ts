@@ -11,6 +11,7 @@ import { FindBusinessesQueryDto } from './dto/find-businesses-query.dto';
 import { Business, BusinessImage, Prisma } from '@prisma/client';
 import { AuthUser } from 'src/auth/types/auth-user.type';
 import { SupabaseStorageService } from 'src/storage/supabase-storage.service';
+import { BillingService } from 'src/billing/billing.service';
 import {
   isBusinessOperational,
   operationalBusinessWhere,
@@ -27,6 +28,7 @@ export class BusinessService {
   constructor(
     private prisma: PrismaService,
     private storage: SupabaseStorageService,
+    private billing: BillingService,
   ) {}
 
   async create(createBusinessDto: CreateBusinessDto, user: AuthUser) {
@@ -47,10 +49,13 @@ export class BusinessService {
     }
 
     try {
-      return await this.prisma.business.create({
+      const business = await this.prisma.business.create({
         data: { ...createBusinessDto, ownerId },
         include: IMAGES_ORDER,
       });
+      // Aviso al admin para que lo revise y apruebe (no lanza).
+      void this.billing.notifyNewBusiness(business.id);
+      return business;
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -113,6 +118,11 @@ export class BusinessService {
         isOperational: isBusinessOperational(business),
       },
       employeeId,
+      // Estado del plan y cómo pagar: solo para el dueño.
+      billing:
+        user.role === 'BUSINESS_OWNER'
+          ? this.billing.ownerView(business)
+          : null,
     };
   }
 

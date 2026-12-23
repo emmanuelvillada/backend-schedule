@@ -8,9 +8,11 @@ import { JwtStrategy } from './jwt.strategy';
 import { GoogleStrategy } from './google.strategy';
 import { StringValue } from 'ms';
 import { MailService } from 'src/mail/mail.service';
+import { BillingModule } from 'src/billing/billing.module';
 
 @Module({
   imports: [
+    BillingModule,
     PassportModule,
     JwtModule.register({
       secret: process.env.JWT_SECRET,

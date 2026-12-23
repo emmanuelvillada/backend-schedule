@@ -29,6 +29,7 @@ model User {
   reviews                 Review[]                  @relation("ClientReviews")
   conversations           Conversation[]            @relation("ClientConversations")
   sentMessages            Message[]                 @relation("SentMessages")
+  recordedPayments        SubscriptionPayment[]     @relation("RecordedPayments")
 }
 
 model EmailVerificationToken {
@@ -62,6 +63,13 @@ model Business {
   rejectionReason    String?
   // Fin de la vigencia (prueba o mes pagado). Vencido = deja de operar.
   subscriptionEndsAt DateTime?
+  // Último recordatorio de vencimiento enviado para la vigencia actual
+  // (7, 3, 1, 0 = venció, -1 = terminó la gracia). Se limpia al cambiar
+  // subscriptionEndsAt. Ver src/billing/billing-reminders.service.ts.
+  subscriptionReminderStage Int?
+  // Última vez que el admin le escribió por WhatsApp para cobrarle.
+  lastBillingContactAt      DateTime?
+  subscriptionPayments      SubscriptionPayment[]
   createdAt    DateTime         @default(now())
   appointments Appointment[]
   owner        User             @relation("OwnerBusinesses", fields: [ownerId], references: [id])
@@ -302,6 +310,38 @@ enum BusinessApprovalStatus {
   PENDING
   APPROVED
   REJECTED
+}
+
+// Pago del plan de un negocio, registrado a mano por el admin tras recibir
+// el comprobante (por ahora no hay cobro en línea). Cada pago extiende la
+// vigencia `daysAdded` días: periodStart → periodEnd.
+model SubscriptionPayment {
+  id           String                    @id @default(uuid())
+  businessId   String
+  amount       Int // pesos colombianos
+  method       SubscriptionPaymentMethod
+  reference    String?
+  notes        String?
+  daysAdded    Int
+  periodStart  DateTime
+  periodEnd    DateTime
+  recordedById String?
+  createdAt    DateTime                  @default(now())
+
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  recordedBy User?    @relation("RecordedPayments", fields: [recordedById], references: [id], onDelete: SetNull)
+
+  @@index([businessId, createdAt])
+  @@index([createdAt])
+}
+
+enum SubscriptionPaymentMethod {
+  NEQUI
+  DAVIPLATA
+  BANCOLOMBIA
+  TRANSFERENCIA
+  EFECTIVO
+  OTRO
 }
 
 enum AppointmentStatus {
